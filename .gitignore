@@ -5,3 +5,10 @@ coverage
 .hermes-data/
 hermes.config.json
 .alma-snapshots
+
+# qq-bridge (Python)
+__pycache__/
+*.py[cod]
+.pytest_cache/
+*.bak-*
+*.pre-tools-*

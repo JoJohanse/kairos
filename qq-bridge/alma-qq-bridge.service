@@ -1,0 +1,22 @@
+[Unit]
+Description=QQ to Alma Bridge
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+WorkingDirectory=/root/alma-qq-bridge
+Environment=ALMA_QQ_BRIDGE_ENV_FILE=/root/.hermes/.env
+Environment=ALMA_BASE_URL=http://127.0.0.1:23001
+Environment=PUSH_HOST=127.0.0.1
+Environment=PUSH_PORT=23102
+Environment=LOG_LEVEL=INFO
+ExecStart=/usr/bin/python3 /root/alma-qq-bridge/main.py
+Restart=on-failure
+RestartSec=5
+StandardOutput=journal
+StandardError=journal
+NoNewPrivileges=true
+
+[Install]
+WantedBy=multi-user.target

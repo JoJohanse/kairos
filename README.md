@@ -25,6 +25,10 @@ It can run standalone or as the proactive-conversation engine for either of two 
   - [Start](#start)
   - [CLI flags](#cli-flags)
   - [`almaBridge` settings](#almabridge-settings)
+- [QQ bridge](#qq-bridge)
+  - [Requirements](#requirements-1)
+  - [Run](#run-1)
+  - [Configuration](#configuration-1)
 - [Hermes host (legacy) — hermes-agent plugin](#hermes-host-legacy--hermes-agent-plugin)
   - [Delivery modes](#delivery-modes)
   - [Prerequisites](#prerequisites)
@@ -50,6 +54,7 @@ kairos/
 │   ├── scheduler/            # setInterval tasks, skips overlapping runs
 │   └── builtins/
 │       └── proactive-chat/   # the proactive-conversation plugin (internals: its own README)
+├── qq-bridge/                # Python QQ Bot <-> Alma daemon + POST /push listener
 └── hermes-plugin/kairos/     # native hermes-agent plugin (bridges to the sidecar)
 ```
 
@@ -165,6 +170,53 @@ In `hermes.config.json`:
 | `qq` | `""` | Fixed QQ openid; empty means the session id is passed as `qq` |
 
 The proactive-chat plugin's own `delivery.mode` and `decision` settings still govern timing and authorship; see [Configuration](#configuration).
+
+---
+
+## QQ bridge
+
+`qq-bridge/` is a small Python async daemon that connects a QQ Bot to a local Alma daemon and closes the loop with kairos' proactive delivery:
+
+- Inbound: QQ Bot WebSocket (`api.sgroup.qq.com`) → `POST /api/threads` and `POST /api/threads/:id/send` on the local Alma REST API (default `http://127.0.0.1:23001`), mapping each QQ user to a stable Alma thread id in `MAPPING_FILE`.
+- Outbound: kairos' `src/alma-bridge/` posts `{qq, text}` to the bridge's loopback `POST /push` (default `http://127.0.0.1:23102/push`), which delivers it back to QQ.
+- Reply completeness: Alma's Go server streams parts (opening text, tool calls, final text). The bridge waits until the last terminal `text` part has stayed unchanged for `ALMA_QQ_BRIDGE_REPLY_STABLE_SECONDS` (default `4.0`) before replying, so the opening line is never sent as the final answer.
+
+### Requirements
+
+Python >= 3.10, `httpx`, `aiohttp`; `pytest` to run the bridge tests.
+
+### Run
+
+```bash
+pip install httpx aiohttp
+python3 qq-bridge/main.py --env-file /path/to/.env --check-config   # validate config, no network
+python3 qq-bridge/main.py                                          # run the daemon
+python3 -m pytest qq-bridge/tests                                  # bridge tests
+```
+
+`qq-bridge/alma-qq-bridge.service` is a sample systemd unit — edit `WorkingDirectory`, `ALMA_QQ_BRIDGE_ENV_FILE` and `ExecStart` paths for your host before installing. `--check-config` prints a redacted summary only; secret values are never logged or echoed.
+
+### Configuration
+
+Credentials are read from the environment and, by default, from `ALMA_QQ_BRIDGE_ENV_FILE` (`/root/.hermes/.env`); CLI flags override the env file.
+
+| Variable | Default | Purpose |
+| --- | --- | --- |
+| `QQ_APP_ID` | *(required)* | QQ Bot AppID |
+| `QQ_CLIENT_SECRET` | *(required)* | QQ Bot client secret |
+| `QQ_ALLOWED_USERS` | *(required)* | Comma/whitespace-separated QQ openids; fail closed, empty refuses to start |
+| `QQBOT_HOME_CHANNEL` | `""` | Default home channel for the bot |
+| `ALMA_QQ_BRIDGE_ENV_FILE` | `/root/.hermes/.env` | Read-only dotenv file |
+| `ALMA_BASE_URL` | `http://127.0.0.1:23001` | Local Alma REST base URL |
+| `PUSH_HOST` / `PUSH_PORT` | `127.0.0.1` / `23102` | Loopback `POST /push` listener (must match `almaBridge.pushUrl`) |
+| `MAPPING_FILE` | `/root/alma-qq-bridge/threads.json` | QQ user → Alma thread mapping |
+| `QQ_TOKEN_URL` | `https://bots.qq.com/app/getAppAccessToken` | QQ access-token endpoint |
+| `QQ_API_BASE` | `https://api.sgroup.qq.com` | QQ REST/WebSocket API base |
+| `LOG_LEVEL` | `INFO` | Logging level |
+| `ALMA_QQ_BRIDGE_TOOLS` | `mcp-search-proxy__web-search-prime_web_search_prime mcp-search-proxy__web-reader_webReader` | MCP tool keys attached to new QQ threads via `PUT /api/threads/:id`; set empty to disable |
+| `ALMA_QQ_BRIDGE_REPLY_STABLE_SECONDS` | `4.0` | Seconds the final assistant text must stay unchanged before being sent to QQ |
+
+CLI flags: `--env-file`, `--alma-base-url`, `--push-host`, `--push-port`, `--mapping-file`, `--check-config`.
 
 ---
 

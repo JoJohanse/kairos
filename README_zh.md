@@ -25,6 +25,10 @@
   - [启动](#启动)
   - [命令行参数](#命令行参数)
   - [`almaBridge` 配置项](#almabridge-配置项)
+- [QQ 桥](#qq-桥)
+  - [环境要求](#环境要求-1)
+  - [运行](#运行-1)
+  - [配置项](#配置项)
 - [Hermes 宿主（legacy）— 安装 hermes-agent 插件](#hermes-宿主legacy--安装-hermes-agent-插件)
   - [投递模式](#投递模式)
   - [前置要求](#前置要求)
@@ -50,6 +54,7 @@ kairos/
 │   ├── scheduler/            # setInterval 任务，跳过重叠执行
 │   └── builtins/
 │       └── proactive-chat/   # 主动性对话插件（详见其 README）
+├── qq-bridge/                # Python QQ 机器人 <-> Alma 守护进程 + POST /push 监听
 └── hermes-plugin/kairos/     # hermes-agent 原生插件（桥接 sidecar）
 ```
 
@@ -165,6 +170,53 @@ npm run alma -- --enable --qq <qq-openid>         # 不改 hermes.config.json �
 | `qq` | `""` | 固定 QQ openid；留空则直接使用会话 id 作为 `qq` |
 
 主动消息时机与内容仍由 proactive-chat 插件自身的 `delivery.mode` 与 `decision` 配置决定，见[配置](#配置)。
+
+---
+
+## QQ 桥
+
+`qq-bridge/` 是一个 Python 异步守护进程，把 QQ 机器人接到本机 Alma 守护进程，并与 kairos 的主动消息投递形成闭环：
+
+- 入站：QQ 机器人 WebSocket（`api.sgroup.qq.com`）→ 本机 Alma REST API（默认 `http://127.0.0.1:23001`）的 `POST /api/threads` 与 `POST /api/threads/:id/send`，用户与 Alma 会话的对应关系保存在 `MAPPING_FILE`。
+- 出站：kairos 的 `src/alma-bridge/` 通过 `POST /push`（默认 `http://127.0.0.1:23102/push`）把 `{qq, text}` 发给桥，由桥回发到 QQ。
+- 回复完整性：Alma（Go 版）以多个 part 流式返回（开场文本、工具调用、最终文本）。桥会等待最后一个终态 `text` part 连续 `ALMA_QQ_BRIDGE_REPLY_STABLE_SECONDS`（默认 `4.0` 秒）不再变化才回复 QQ，避免把开场白当成最终答案提前发出。
+
+### 环境要求
+
+Python >= 3.10、`httpx`、`aiohttp`；运行桥的测试还需要 `pytest`。
+
+### 运行
+
+```bash
+pip install httpx aiohttp
+python3 qq-bridge/main.py --env-file /path/to/.env --check-config   # 只校验配置，不联网
+python3 qq-bridge/main.py                                          # 启动守护进程
+python3 -m pytest qq-bridge/tests                                  # 桥的测试
+```
+
+`qq-bridge/alma-qq-bridge.service` 是 systemd unit 示例，安装前按实际主机修改 `WorkingDirectory`、`ALMA_QQ_BRIDGE_ENV_FILE` 和 `ExecStart` 路径。`--check-config` 只输出脱敏后的配置摘要，绝不打印或回显密钥。
+
+### 配置项
+
+凭据从环境变量读取，默认还会读取 `ALMA_QQ_BRIDGE_ENV_FILE`（`/root/.hermes/.env`）；命令行参数优先级高于 env 文件。
+
+| 变量 | 默认值 | 用途 |
+| --- | --- | --- |
+| `QQ_APP_ID` | *（必填）* | QQ 机器人 AppID |
+| `QQ_CLIENT_SECRET` | *（必填）* | QQ 机器人 client secret |
+| `QQ_ALLOWED_USERS` | *（必填）* | 允许访问的 QQ openid 列表（逗号或空白分隔）；fail closed，为空则拒绝启动 |
+| `QQBOT_HOME_CHANNEL` | `""` | 机器人默认归属频道 |
+| `ALMA_QQ_BRIDGE_ENV_FILE` | `/root/.hermes/.env` | 只读 dotenv 文件 |
+| `ALMA_BASE_URL` | `http://127.0.0.1:23001` | 本机 Alma REST 根地址 |
+| `PUSH_HOST` / `PUSH_PORT` | `127.0.0.1` / `23102` | 本地 `POST /push` 监听地址（须与 `almaBridge.pushUrl` 一致） |
+| `MAPPING_FILE` | `/root/alma-qq-bridge/threads.json` | QQ 用户 → Alma 会话映射文件 |
+| `QQ_TOKEN_URL` | `https://bots.qq.com/app/getAppAccessToken` | QQ access-token 接口 |
+| `QQ_API_BASE` | `https://api.sgroup.qq.com` | QQ REST/WebSocket API 根地址 |
+| `LOG_LEVEL` | `INFO` | 日志级别 |
+| `ALMA_QQ_BRIDGE_TOOLS` | `mcp-search-proxy__web-search-prime_web_search_prime mcp-search-proxy__web-reader_webReader` | 新建 QQ 会话时通过 `PUT /api/threads/:id` 挂载的 MCP 工具键；置空则不挂载 |
+| `ALMA_QQ_BRIDGE_REPLY_STABLE_SECONDS` | `4.0` | 最终回复文本保持不变多久后才发往 QQ（秒） |
+
+命令行参数：`--env-file`、`--alma-base-url`、`--push-host`、`--push-port`、`--mapping-file`、`--check-config`。
 
 ---
 
