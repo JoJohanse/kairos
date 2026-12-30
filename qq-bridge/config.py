@@ -21,6 +21,22 @@ DEFAULT_ENV_FILE = "/root/.hermes/.env"
 INTENTS = (1 << 25) | (1 << 30) | (1 << 12) | (1 << 26)
 USER_AGENT = "alma-qq-bridge/1.0"
 MAX_MESSAGE_LENGTH = 4000
+MSG_TYPE_TEXT = 0
+MSG_TYPE_MARKDOWN = 2
+DEFAULT_MSG_TYPE = "markdown"
+
+
+def normalize_msg_type(value: str) -> str:
+    """Map ALMA_QQ_BRIDGE_MSG_TYPE to 'markdown' or 'text' (fail closed on typos)."""
+    normalized = (value or "").strip().lower()
+    if normalized in ("markdown", "md", "2"):
+        return "markdown"
+    if normalized in ("text", "plain", "0"):
+        return "text"
+    raise ValueError(
+        "ALMA_QQ_BRIDGE_MSG_TYPE must be 'markdown' or 'text' (or 2 / 0); "
+        f"got {value!r}"
+    )
 
 
 def parse_list(value: str) -> list[str]:
@@ -77,6 +93,7 @@ class BridgeConfig:
     reply_timeout: float = 180.0
     reply_poll_interval: float = 1.0
     log_level: str = "INFO"
+    msg_type: str = DEFAULT_MSG_TYPE
 
     @classmethod
     def from_env(
@@ -113,6 +130,9 @@ class BridgeConfig:
             token_url=merged.get("QQ_TOKEN_URL", TOKEN_URL),
             api_base=merged.get("QQ_API_BASE", API_BASE),
             log_level=merged.get("LOG_LEVEL", "INFO").upper(),
+            msg_type=normalize_msg_type(
+                merged.get("ALMA_QQ_BRIDGE_MSG_TYPE", DEFAULT_MSG_TYPE)
+            ),
         )
 
     def is_allowed(self, qq: Optional[str]) -> bool:
@@ -131,4 +151,5 @@ class BridgeConfig:
             "api_base": self.api_base,
             "push_listen": f"{self.push_host}:{self.push_port}",
             "mapping_file": self.mapping_file,
+            "msg_type": self.msg_type,
         }

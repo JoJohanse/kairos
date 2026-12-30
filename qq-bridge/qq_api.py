@@ -9,7 +9,7 @@ from typing import Any, List, Optional
 import httpx
 
 from chunking import MAX_MESSAGE_LENGTH, split_message
-from config import BridgeConfig, USER_AGENT
+from config import BridgeConfig, MSG_TYPE_MARKDOWN, MSG_TYPE_TEXT, USER_AGENT
 from qq_token import TokenManager
 
 logger = logging.getLogger("alma-qq-bridge.qq_api")
@@ -80,24 +80,51 @@ class QQRestClient:
         msg_id: Optional[str] = None,
         max_length: int = MAX_MESSAGE_LENGTH,
     ) -> List[str]:
-        """Send text in <=max_length chunks; msg_id is included only on chunk 1."""
+        """Send markdown/text in <=max_length chunks; msg_id is included only on chunk 1.
+
+        Markdown mode matches the Hermes QQ adapter: msg_type=2 with
+        {"markdown": {"content": ...}} (content field must be absent). If QQ
+        rejects a markdown chunk, retry that same chunk as msg_type=0 text.
+        """
         chunks = split_message(text, max_length)
         if not chunks:
             return []
         path = self.messages_path(kind, target_id)
         base_seq = next_msg_seq()
+        use_markdown = self.config.msg_type == "markdown"
         sent: List[str] = []
         for index, chunk in enumerate(chunks):
-            body: dict[str, Any] = {
-                "msg_type": 0,
+            msg_seq = (base_seq + index) % 65536
+            markdown_body: dict[str, Any] = {
+                "msg_type": MSG_TYPE_MARKDOWN,
+                "markdown": {"content": chunk},
+                "msg_seq": msg_seq,
+            }
+            text_body: dict[str, Any] = {
+                "msg_type": MSG_TYPE_TEXT,
                 "content": chunk,
-                "msg_seq": base_seq + index,
+                "msg_seq": msg_seq,
             }
             if index == 0 and msg_id:
-                body["msg_id"] = msg_id
-            data = await self._request("POST", path, body)
+                markdown_body["msg_id"] = msg_id
+                text_body["msg_id"] = msg_id
+            if use_markdown:
+                try:
+                    data = await self._request("POST", path, markdown_body)
+                except QQApiError as exc:
+                    logger.warning(
+                        "Markdown send failed (%s), falling back to plain text "
+                        "for chunk %d/%d to %s %s",
+                        exc, index + 1, len(chunks), kind, target_id,
+                    )
+                    data = await self._request("POST", path, text_body)
+            else:
+                data = await self._request("POST", path, text_body)
             sent.append(str(data.get("id", "")))
-        logger.info("Sent %d chunk(s) to %s %s", len(sent), kind, target_id)
+        logger.info(
+            "Sent %d chunk(s) to %s %s (msg_type=%s)",
+            len(sent), kind, target_id, "markdown" if use_markdown else "text",
+        )
         return sent
 
     async def aclose(self) -> None:

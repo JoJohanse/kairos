@@ -93,8 +93,9 @@ def test_c2c_single_message_roundtrip(tmp_path):
             assert state["created"] == 1
             path, body = state["qq_requests"][0]
             assert path == f"/v2/users/{ALLOWED_QQ}/messages"
-            assert body["content"] == "你好，来自 Alma"
-            assert body["msg_type"] == 0
+            assert body["markdown"]["content"] == "你好，来自 Alma"
+            assert body["msg_type"] == 2
+            assert "content" not in body
             assert body["msg_id"] == "msg-1"
             assert isinstance(body["msg_seq"], int)
             assert state["tool_puts"] == [("/api/threads/thread-1", {"tools": list(DEFAULT_TOOLS)})]
@@ -142,7 +143,8 @@ def test_c2c_message_create_and_group_at_mention(tmp_path):
             assert state["alma_sends"] == ["hi", "在吗"]
             assert state["created"] == 1  # same QQ user -> same thread
             assert state["qq_requests"][1][0] == f"/v2/groups/{GROUP_OPENID}/messages"
-            assert state["qq_requests"][1][1]["content"] == "群回复"
+            assert state["qq_requests"][1][1]["markdown"]["content"] == "群回复"
+            assert state["qq_requests"][1][1]["msg_type"] == 2
             assert state["qq_requests"][1][1]["msg_id"] == "grp-1"
         finally:
             await client.aclose()
@@ -180,8 +182,9 @@ def test_reply_over_4000_is_chunked(tmp_path):
             assert len(sent) == 3
             assert len(state["qq_requests"]) == 3
             bodies = [b for _, b in state["qq_requests"]]
-            assert [len(b["content"]) for b in bodies] == [4000, 4000, 1500]
-            assert "".join(b["content"] for b in bodies) == "长" * 9500
+            assert all(b["msg_type"] == 2 and "content" not in b for b in bodies)
+            assert [len(b["markdown"]["content"]) for b in bodies] == [4000, 4000, 1500]
+            assert "".join(b["markdown"]["content"] for b in bodies) == "长" * 9500
             assert "msg_id" in bodies[0] and "msg_id" not in bodies[1] and "msg_id" not in bodies[2]
             assert len({b["msg_seq"] for b in bodies}) == 3
         finally:
@@ -201,7 +204,8 @@ def test_push_endpoint(tmp_path):
                 assert (await resp.json())["ok"] is True
                 path, body = state["qq_requests"][0]
                 assert path == f"/v2/users/{ALLOWED_QQ}/messages"
-                assert body["content"] == "每日播报"
+                assert body["markdown"]["content"] == "每日播报"
+                assert body["msg_type"] == 2
                 assert "msg_id" not in body
 
                 resp = await http.post("/push", data={"qq": ALLOWED_QQ, "text": "form push"})
@@ -403,7 +407,8 @@ def test_go_streaming_assistant_reply_is_not_truncated(tmp_path, monkeypatch):
             )
             assert sent == ["sent-1"]
             assert len(state["qq_requests"]) == 1
-            assert state["qq_requests"][0][1]["content"] == full
+            assert state["qq_requests"][0][1]["markdown"]["content"] == full
+            assert state["qq_requests"][0][1]["msg_type"] == 2
             assert state["qq_requests"][0][1]["msg_id"] == "qq-trunc-1"
             assert state["polls"] >= 5  # 1 before + 2 streaming + stable-done window
         finally:
