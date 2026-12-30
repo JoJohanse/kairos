@@ -1,4 +1,4 @@
-# hermes-kairos
+# kairos
 
 ![License: MITNC-1.0](https://img.shields.io/badge/license-MITNC--1.0-red?style=flat-square) ![Node >= 20](https://img.shields.io/badge/node-%3E%3D20-brightgreen?style=flat-square) ![Runtime dependencies: 0](https://img.shields.io/badge/runtime%20dependencies-0-orange?style=flat-square)
 
@@ -7,6 +7,8 @@
 ![KAIROS —— 思考 · 记忆 · 发起对话](docs/images/banner-zh.jpg)
 
 **KAIROS**（Autonomous Initiative and Response Orchestration System 内核）是一个小型、零依赖的 agent 运行时，用于构建能**主动发起**对话而不仅是被动应答的智能体。内核提供自治 agent 所需的共享服务——类型化事件总线、内存态会话/消息存储、带重叠保护的间隔调度器、可插拔 LLM Provider、故障隔离的插件注册表——并把所有行为委托给插件；首个内置插件是**主动性对话**插件，决定 agent 何时应该主动开口。
+
+它既可独立运行，也可作为两种宿主的主动性对话引擎：**Alma**（`src/alma-bridge/`）与 **Hermes**（`src/hermes-bridge/`，legacy）。
 
 ## 目录
 
@@ -18,7 +20,12 @@
 - [测试](#测试)
 - [校准报告](#校准报告)
 - [基线仿真](#基线仿真)
-- [在 hermes-agent 中安装本插件](#在-hermes-agent-中安装本插件)
+- [以 Alma 宿主运行](#以-alma-宿主运行)
+  - [Alma 前置要求](#alma-前置要求)
+  - [启动](#启动)
+  - [命令行参数](#命令行参数)
+  - [`almaBridge` 配置项](#almabridge-配置项)
+- [Hermes 宿主（legacy）— 安装 hermes-agent 插件](#hermes-宿主legacy--安装-hermes-agent-插件)
   - [投递模式](#投递模式)
   - [前置要求](#前置要求)
   - [安装步骤](#安装步骤)
@@ -32,10 +39,11 @@
 ## 架构
 
 ```
-hermes-kairos/
+kairos/
 ├── src/
 │   ├── config/               # loadConfig()：环境变量默认值 + 可选 hermes.config.json
 │   ├── core/                 # 类型定义、类型化事件总线、会话管理器、JsonStore、runtime 装配
+│   ├── alma-bridge/          # Alma 宿主入口（会话适配 + 主动消息推送）
 │   ├── hermes-bridge/        # 供 hermes-agent 插件使用的 HTTP sidecar 入口
 │   ├── llm/                  # 基于 fetch 的 OpenAI 兼容 provider + 测试用确定性 mock
 │   ├── plugins/              # Plugin / PluginContext 类型、故障隔离注册表
@@ -71,7 +79,7 @@ npm install
 ## 运行
 
 ```bash
-npm run dev      # tsx src/index.ts —— 启动运行时，输出 "hermes-kairos runtime started"
+npm run dev      # tsx src/index.ts —— 启动运行时，输出 "kairos runtime started"
 npm run build    # tsc → dist/   （运行：node dist/index.js）
 ```
 
@@ -101,7 +109,66 @@ npm run sim -- --scenario G1  # 只跑一个场景
 
 ---
 
-## 在 hermes-agent 中安装本插件
+## 以 Alma 宿主运行
+
+`src/alma-bridge/` 启动同一套内核与 `ProactiveChatPlugin`：通过 `AlmaSessionAdapter` 把 Alma 的消息行规范化后喂给会话管理器，通过 `createAlmaDeliveryHandler` 把主动消息 POST 给 `alma-qq-bridge`。它不依赖 `src/hermes-bridge/` 或 `hermes-plugin/`，`hermesBridge.enabled` 可以保持关闭。
+
+### Alma 前置要求
+
+- Node.js >= 20 + npm（若要编译产物 `dist/`，先执行 `npm install && npm run build`）
+- 通过 `LLM_BASE_URL` / `LLM_API_KEY` / `LLM_MODEL` 或 `hermes.config.json` 配置可用的 LLM
+- `alma-qq-bridge` 已启动并接受 `POST /push`（请求体 `{qq, text}`，默认 `http://127.0.0.1:23102/push`）
+
+### 启动
+
+```bash
+npm run alma                                      # 常驻运行：按插件配置的心跳间隔评估
+npm run alma -- --run-once                        # 只评估一次后退出
+npm run alma -- --enable --qq <qq-openid>         # 不改 hermes.config.json 直接启动
+```
+
+按 `Ctrl+C`（Windows 下也支持 SIGINT / SIGTERM / SIGBREAK）优雅停机。
+
+### 命令行参数
+
+所有参数均可选。出现任一已知参数，或带 `--enable` / `--run-once`，即表示本次启动启用 `almaBridge.enabled: true`。优先级：命令行参数 > `hermes.config.json` > 内置默认值。
+
+| 参数 | 用途 | 默认值 |
+| --- | --- | --- |
+| `--config PATH` | 配置文件路径 | `<cwd>/hermes.config.json` |
+| `--data-dir DIR` | 插件状态目录，开头的 `~` 会展开 | `~/.config/alma/kairos-data` |
+| `--push-url URL` | `alma-qq-bridge` 推送地址 | `http://127.0.0.1:23102/push` |
+| `--qq ID` | 会话 id 本身不是 QQ id 时使用的固定 QQ openid | `""`（直接把会话 id 当作 `qq`） |
+| `--enable` | 本次启动启用 Alma 桥接 | `false` |
+| `--run-once` | 启动后强制执行一次 `plugin.runOnce()` 并退出 | `false` |
+
+### `almaBridge` 配置项
+
+在 `hermes.config.json` 中设置：
+
+```json
+{
+  "almaBridge": {
+    "enabled": true,
+    "dataDir": "~/.config/alma/kairos-data",
+    "pushUrl": "http://127.0.0.1:23102/push",
+    "qq": ""
+  }
+}
+```
+
+| 字段 | 默认值 | 用途 |
+| --- | --- | --- |
+| `enabled` | `false` | `npm run alma` 是否启动；显式命令行参数会在本次启动时覆盖它 |
+| `dataDir` | `~/.config/alma/kairos-data` | proactive-chat 的 JSON 状态目录（情绪、HOLD 队列、发送时间戳） |
+| `pushUrl` | `http://127.0.0.1:23102/push` | 接受 `{qq, text}` 的本地推送端点 |
+| `qq` | `""` | 固定 QQ openid；留空则直接使用会话 id 作为 `qq` |
+
+主动消息时机与内容仍由 proactive-chat 插件自身的 `delivery.mode` 与 `decision` 配置决定，见[配置](#配置)。
+
+---
+
+## Hermes 宿主（legacy）— 安装 hermes-agent 插件
 
 本仓库自带一个 [hermes-agent](https://github.com/NousResearch/hermes-agent) 原生插件（`hermes-plugin/kairos/`），把 proactive-chat 的主动性对话能力以 hermes 插件形式接入：插件自动拉起并监管 kairos sidecar（`src/hermes-bridge/`），把 hermes 的会话活动喂给 KAIROS 门控，在合适时机通过 `ctx.inject_message()` 主动发起对话。
 

@@ -1,4 +1,4 @@
-# hermes-kairos
+# kairos
 
 ![License: MITNC-1.0](https://img.shields.io/badge/license-MITNC--1.0-red?style=flat-square) ![Node >= 20](https://img.shields.io/badge/node-%3E%3D20-brightgreen?style=flat-square) ![Runtime dependencies: 0](https://img.shields.io/badge/runtime%20dependencies-0-orange?style=flat-square)
 
@@ -7,6 +7,8 @@
 ![KAIROS — Think · Memory · Conversation](docs/images/banner-en.jpg)
 
 **KAIROS** (Kernel for Autonomous Initiative and Response Orchestration System) is a small, dependency-free agent runtime for building agents that *start* conversations rather than only answer them. The kernel supplies the shared services an autonomous agent needs — a typed event bus, in-memory session/message storage, an interval scheduler with overlap protection, a pluggable LLM provider, and a failure-isolated plugin registry — and delegates all behavior to plugins; the first of them is a **proactive-conversation** plugin that decides when the agent should speak up on its own.
+
+It can run standalone or as the proactive-conversation engine for either of two hosts: **Alma** (`src/alma-bridge/`) and **Hermes** (`src/hermes-bridge/`, legacy).
 
 ## Contents
 
@@ -18,7 +20,12 @@
 - [Test](#test)
 - [Calibration report](#calibration-report)
 - [Baseline simulation](#baseline-simulation)
-- [Install as a hermes-agent plugin](#install-as-a-hermes-agent-plugin)
+- [Run with Alma](#run-with-alma)
+  - [Alma prerequisites](#alma-prerequisites)
+  - [Start](#start)
+  - [CLI flags](#cli-flags)
+  - [`almaBridge` settings](#almabridge-settings)
+- [Hermes host (legacy) — hermes-agent plugin](#hermes-host-legacy--hermes-agent-plugin)
   - [Delivery modes](#delivery-modes)
   - [Prerequisites](#prerequisites)
   - [Steps](#steps)
@@ -32,10 +39,11 @@
 ## Architecture
 
 ```
-hermes-kairos/
+kairos/
 ├── src/
 │   ├── config/               # loadConfig(): env defaults + optional hermes.config.json
 │   ├── core/                 # types, typed event bus, session manager, JsonStore, runtime
+│   ├── alma-bridge/          # Alma host entry (session adapter + push delivery)
 │   ├── hermes-bridge/        # HTTP sidecar entry used by the hermes-agent plugin
 │   ├── llm/                  # fetch-based OpenAI-compatible provider + deterministic mock
 │   ├── plugins/              # Plugin / PluginContext types, failure-isolated registry
@@ -71,7 +79,7 @@ npm install
 ## Run
 
 ```bash
-npm run dev      # tsx src/index.ts — boots the runtime, logs "hermes-kairos runtime started"
+npm run dev      # tsx src/index.ts — boots the runtime, logs "kairos runtime started"
 npm run build    # tsc → dist/   (run with: node dist/index.js)
 ```
 
@@ -101,7 +109,66 @@ Every scenario carries the numbers it produced when it was written down — how 
 
 ---
 
-## Install as a hermes-agent plugin
+## Run with Alma
+
+`src/alma-bridge/` boots the same kernel and `ProactiveChatPlugin`, normalizes Alma message rows through `AlmaSessionAdapter`, and sends proactive outreach to `alma-qq-bridge` via `createAlmaDeliveryHandler`. It does not depend on `src/hermes-bridge/` or `hermes-plugin/`, and `hermesBridge.enabled` can stay disabled.
+
+### Alma prerequisites
+
+- Node.js >= 20 + npm (`npm install && npm run build` if you want compiled `dist/`)
+- A usable LLM configured via `LLM_BASE_URL` / `LLM_API_KEY` / `LLM_MODEL` or `hermes.config.json`
+- `alma-qq-bridge` running and accepting `POST /push` with `{qq, text}` (default `http://127.0.0.1:23102/push`)
+
+### Start
+
+```bash
+npm run alma                                      # daemon: heartbeat on the plugin's configured interval
+npm run alma -- --run-once                        # one evaluation, then exit
+npm run alma -- --enable --qq <qq-openid>         # launch without editing hermes.config.json
+```
+
+`Ctrl+C` (SIGINT / SIGTERM / SIGBREAK on Windows) stops the bridge gracefully.
+
+### CLI flags
+
+All flags are optional. Any known flag, or `--enable` / `--run-once`, implies `almaBridge.enabled: true` for that launch. Precedence is argv > `hermes.config.json` > built-in defaults.
+
+| Flag | Purpose | Default |
+| --- | --- | --- |
+| `--config PATH` | Config file path | `<cwd>/hermes.config.json` |
+| `--data-dir DIR` | Plugin state directory; leading `~` is expanded | `~/.config/alma/kairos-data` |
+| `--push-url URL` | `alma-qq-bridge` push endpoint | `http://127.0.0.1:23102/push` |
+| `--qq ID` | Fixed QQ openid used when a session id is not itself a QQ id | `""` (session id used verbatim) |
+| `--enable` | Enable the Alma bridge for this launch | `false` |
+| `--run-once` | Boot, force one `plugin.runOnce()` evaluation, exit | `false` |
+
+### `almaBridge` settings
+
+In `hermes.config.json`:
+
+```json
+{
+  "almaBridge": {
+    "enabled": true,
+    "dataDir": "~/.config/alma/kairos-data",
+    "pushUrl": "http://127.0.0.1:23102/push",
+    "qq": ""
+  }
+}
+```
+
+| Field | Default | Purpose |
+| --- | --- | --- |
+| `enabled` | `false` | Whether `npm run alma` starts; explicit CLI flags override it for that launch |
+| `dataDir` | `~/.config/alma/kairos-data` | JSON state for proactive-chat (emotion, HOLD queue, send timestamps) |
+| `pushUrl` | `http://127.0.0.1:23102/push` | Loopback endpoint accepting `{qq, text}` |
+| `qq` | `""` | Fixed QQ openid; empty means the session id is passed as `qq` |
+
+The proactive-chat plugin's own `delivery.mode` and `decision` settings still govern timing and authorship; see [Configuration](#configuration).
+
+---
+
+## Hermes host (legacy) — hermes-agent plugin
 
 This repo ships a native [hermes-agent](https://github.com/NousResearch/hermes-agent) plugin (`hermes-plugin/kairos/`) that exposes the proactive-conversation capability through the official hermes plugin contract: the plugin spawns and supervises the kairos sidecar (`src/hermes-bridge/`), feeds hermes session activity into the KAIROS gate, and at the right moment calls `ctx.inject_message()` so hermes starts a conversation on its own.
 

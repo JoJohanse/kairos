@@ -78,6 +78,11 @@ export class SessionManager {
    * message). It is copied onto the stored message only when supplied, so callers
    * that pass nothing produce exactly the message they produced before.
    *
+   * `id` lets a host supply a stable, externally-owned message id (e.g. Alma's
+   * `message.id`), so digest evidence gates can cite ids the host actually
+   * knows and re-feeding the same message is idempotent. Omitted or blank ids
+   * keep the generated UUID.
+   *
    * @throws If the session does not exist.
    */
   appendMessage(
@@ -85,6 +90,7 @@ export class SessionManager {
     role: MessageRole,
     content: string,
     metadata?: MessageMetadata,
+    id?: string,
   ): Message {
     const session = this.#sessions.get(sessionId);
     if (!session) {
@@ -92,7 +98,7 @@ export class SessionManager {
     }
     const timestamp = this.#now();
     const message: Message = {
-      id: randomUUID(),
+      id: id !== undefined && id.trim() !== '' ? id : randomUUID(),
       sessionId,
       role,
       content,
