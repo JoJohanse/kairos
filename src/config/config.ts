@@ -96,8 +96,43 @@ export const DEFAULT_HERMES_BRIDGE: HermesBridgeConfig = {
   deliveryMode: 'turn',
 };
 
+/** Default data directory for the Alma-side bridge's plugin state. */
+export const DEFAULT_ALMA_DATA_DIR = '~/.config/alma/kairos-data';
+
+/** Default loopback push endpoint exposed by `alma-qq-bridge`. */
+export const DEFAULT_ALMA_PUSH_URL = 'http://127.0.0.1:23102/push';
+
+/** Alma bridge entry configuration (`almaBridge` root slice). */
+export interface AlmaBridgeConfig {
+  /** When false the Alma entry refuses to start unless launched with explicit flags. */
+  enabled: boolean;
+  /** Directory for kernel/plugin JSON state; `~` is expanded at boot. */
+  dataDir: string;
+  /** `alma-qq-bridge` loopback endpoint accepting `{qq, text}`. */
+  pushUrl: string;
+  /**
+   * Optional fixed QQ openid used when a session id is not itself a QQ id.
+   * When empty, the session id is used as the `qq` argument verbatim.
+   */
+  qq: string;
+}
+
+/** Default Alma bridge configuration. Disabled unless explicitly enabled. */
+export const DEFAULT_ALMA_BRIDGE: AlmaBridgeConfig = {
+  enabled: false,
+  dataDir: DEFAULT_ALMA_DATA_DIR,
+  pushUrl: DEFAULT_ALMA_PUSH_URL,
+  qq: '',
+};
+
 /** Options for {@link resolveHermesBridgeConfig}. */
 export interface ResolveHermesBridgeConfigOptions {
+  /** Warning sink for silently-rejected fields. Defaults to `console.warn`. */
+  onWarn?: ConfigWarnHandler;
+}
+
+/** Options for {@link resolveAlmaBridgeConfig}. */
+export interface ResolveAlmaBridgeConfigOptions {
   /** Warning sink for silently-rejected fields. Defaults to `console.warn`. */
   onWarn?: ConfigWarnHandler;
 }
@@ -117,6 +152,8 @@ export interface HermesConfig {
   storage: { dataDir: string };
   /** HTTP sidecar bridge entry configuration. */
   hermesBridge: HermesBridgeConfig;
+  /** Alma-side bridge entry configuration. */
+  almaBridge: AlmaBridgeConfig;
   plugins: {
     /** Raw user-provided slice; the plugin resolves/validates it at init. */
     proactiveChat: Record<string, unknown>;
@@ -227,6 +264,39 @@ export function resolveHermesBridgeConfig(
 }
 
 /**
+ * Resolve a raw `almaBridge` config slice, defaulting and warning on every
+ * malformed field (the same instrumentation contract as `hermesBridge`).
+ */
+export function resolveAlmaBridgeConfig(
+  raw: unknown,
+  options: ResolveAlmaBridgeConfigOptions = {},
+): AlmaBridgeConfig {
+  const warn = options.onWarn ?? defaultConfigWarn;
+  const defaults = DEFAULT_ALMA_BRIDGE;
+
+  if (raw !== undefined && !isPlainObject(raw)) {
+    warn({ field: 'almaBridge', value: raw, reason: 'expected an object; using defaults' });
+  }
+  const root = asObject(raw);
+
+  const enabled = booleanFrom(root, 'enabled', defaults.enabled);
+  if (root['enabled'] !== undefined && typeof root['enabled'] !== 'boolean') {
+    warn({
+      field: 'almaBridge.enabled',
+      value: root['enabled'],
+      reason: 'expected a boolean; using default',
+    });
+  }
+
+  return {
+    enabled,
+    dataDir: stringField(root, 'dataDir', defaults.dataDir, warn, 'almaBridge.dataDir'),
+    pushUrl: stringField(root, 'pushUrl', defaults.pushUrl, warn, 'almaBridge.pushUrl'),
+    qq: stringAllowEmptyFrom(root, 'qq', defaults.qq, warn, 'almaBridge.qq'),
+  };
+}
+
+/**
  * Resolve a raw `jev` config slice, defaulting and warning on every malformed
  * field (the same instrumentation contract as the other kernel slices).
  */
@@ -286,6 +356,7 @@ export function loadConfig(options: LoadConfigOptions = {}): HermesConfig {
     },
     storage: { dataDir: DEFAULT_STORAGE_DATA_DIR },
     hermesBridge: { ...DEFAULT_HERMES_BRIDGE },
+    almaBridge: { ...DEFAULT_ALMA_BRIDGE },
     plugins: {
       proactiveChat: {},
     },
@@ -307,7 +378,7 @@ export function loadConfig(options: LoadConfigOptions = {}): HermesConfig {
   // Sections the loader expects to be objects: a wrong-typed section is ignored
   // wholesale (deep-merge would otherwise treat it as a scalar override), so
   // surface it rather than silently dropping it.
-  for (const section of ['plugins', 'llm', 'storage', 'hermesBridge', 'jev'] as const) {
+  for (const section of ['plugins', 'llm', 'storage', 'hermesBridge', 'almaBridge', 'jev'] as const) {
     const value = parsed[section];
     if (value !== undefined && !isPlainObject(value)) {
       warn({ field: section, value, reason: 'not an object; section ignored' });
@@ -334,6 +405,9 @@ export function loadConfig(options: LoadConfigOptions = {}): HermesConfig {
     : {};
   const mergedBridge: Record<string, unknown> = isPlainObject(merged.hermesBridge)
     ? merged.hermesBridge
+    : {};
+  const mergedAlmaBridge: Record<string, unknown> = isPlainObject(merged.almaBridge)
+    ? merged.almaBridge
     : {};
   const mergedJev: Record<string, unknown> = isPlainObject(merged.jev) ? merged.jev : {};
   const rawDataDir = mergedStorage['dataDir'];
@@ -362,6 +436,7 @@ export function loadConfig(options: LoadConfigOptions = {}): HermesConfig {
     jev: resolveJevConfig(mergedJev, { onWarn: warn }),
     storage: { dataDir },
     hermesBridge: resolveHermesBridgeConfig(mergedBridge, { onWarn: warn }),
+    almaBridge: resolveAlmaBridgeConfig(mergedAlmaBridge, { onWarn: warn }),
     plugins: {
       ...plugins,
       proactiveChat: rawProactive,

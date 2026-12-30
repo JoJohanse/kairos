@@ -3,7 +3,7 @@ import { request as httpRequest } from 'node:http';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import { loadConfig, type HermesBridgeConfig } from '../config/config.js';
+import { DEFAULT_ALMA_BRIDGE, loadConfig, type HermesBridgeConfig } from '../config/config.js';
 import { HermesRuntime } from '../core/runtime.js';
 import type { DecisionBreakdown } from '../builtins/proactive-chat/types.js';
 import { MockProvider } from '../llm/mock.js';
@@ -1092,6 +1092,7 @@ describe('explicit sidecar launch (argv implies enabled)', () => {
       callbackUrl: 'http://127.0.0.1:8672/speak',
       deliveryMode: 'turn' as const,
     },
+    almaBridge: DEFAULT_ALMA_BRIDGE,
   });
 
   it('marks explicitLaunch when any known flag is present', () => {

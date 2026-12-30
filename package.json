@@ -1,5 +1,5 @@
 {
-  "name": "hermes-kairos",
+  "name": "kairos",
   "version": "0.1.0",
   "description": "Kernel for Autonomous Initiative and Response Orchestration System (KAIROS) — a plugin-based agent runtime.",
   "type": "module",
@@ -16,6 +16,7 @@
     "build": "tsc",
     "dev": "tsx src/index.ts",
     "bridge": "tsx src/hermes-bridge/main.ts",
+    "alma": "tsx src/alma-bridge/main.ts",
     "report": "tsx src/scripts/calibration-report.ts",
     "shadow": "tsx src/scripts/shadow-report.ts",
     "acceptance": "tsx src/scripts/acceptance.ts",

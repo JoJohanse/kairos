@@ -25,7 +25,7 @@ async function main(): Promise<void> {
   runtime.register(createProactiveChatPlugin({ onWarn }));
 
   await runtime.start();
-  console.log('hermes-kairos runtime started');
+  console.log('kairos runtime started');
 
   // Keep the process alive until a shutdown signal arrives. Scheduled plugin
   // tasks use unref'd timers, so the kernel owns liveness explicitly.
@@ -35,12 +35,12 @@ async function main(): Promise<void> {
   const shutdown = async (signal: NodeJS.Signals): Promise<void> => {
     if (shuttingDown) return;
     shuttingDown = true;
-    console.log(`hermes-kairos received ${signal}, shutting down…`);
+    console.log(`kairos received ${signal}, shutting down…`);
     clearInterval(keepAlive);
     try {
       await runtime.stop();
     } catch (error) {
-      console.error('hermes-kairos shutdown error:', error);
+      console.error('kairos shutdown error:', error);
       process.exitCode = 1;
     }
   };
@@ -54,6 +54,6 @@ async function main(): Promise<void> {
 }
 
 main().catch((error: unknown) => {
-  console.error('hermes-kairos failed to start:', error);
+  console.error('kairos failed to start:', error);
   process.exitCode = 1;
 });
