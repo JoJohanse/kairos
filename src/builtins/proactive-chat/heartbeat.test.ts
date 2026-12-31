@@ -420,6 +420,105 @@ describe('Heartbeat (per-session pipeline)', () => {
     expect(extra?.scoreAtEnqueue).toBeCloseTo(0.126, 5);
   });
 
+  it('logs llm_error, retries a stub with backoff and drops it after 3 attempts', async () => {
+    const log = vi.spyOn(console, 'log').mockImplementation(() => {});
+    try {
+      const h = makeHarness({
+        slice: generateSlice(),
+        llm: new StubLlm(async () => {
+          throw new Error('no key');
+        }),
+      });
+      const session = h.userSession('hi');
+      const start = atLocal(12, 20);
+      h.clock.nowMs = start;
+      h.queue.enqueue(makeStub(session.id, start, 0.5));
+
+      await h.tick(session, atLocal(12, 30));
+      const output = log.mock.calls.flat().join('\n');
+      expect(output).toContain('[proactive-chat] skipped reason=llm_error score=');
+      expect(output).toContain('[proactive-chat] requeued reason=llm_error attempts=1');
+      expect(h.queue.size(session.id)).toBe(1);
+      const first = h.queue.entries(session.id)[0];
+      expect(first?.attempts).toBe(1);
+      expect(first?.retryAfter).toBe(atLocal(12, 30) + 10_000);
+      expect(h.llm.complete).toHaveBeenCalledTimes(1);
+
+      // Ticks inside the backoff window must not hammer the LLM.
+      await h.tick(session, atLocal(12, 30) + 1_500);
+      await h.tick(session, atLocal(12, 30) + 9_000);
+      expect(h.llm.complete).toHaveBeenCalledTimes(1);
+
+      await h.tick(session, atLocal(12, 30) + 10_000);
+      expect(h.llm.complete).toHaveBeenCalledTimes(2);
+      const second = h.queue.entries(session.id)[0];
+      expect(second?.attempts).toBe(2);
+      expect(second?.retryAfter).toBe(atLocal(12, 30) + 30_000);
+
+      await h.tick(session, atLocal(12, 30) + 30_000);
+      expect(h.llm.complete).toHaveBeenCalledTimes(3);
+      expect(h.queue.size(session.id)).toBe(0);
+      expect(log.mock.calls.flat().join('\n')).toContain(
+        '[proactive-chat] dropped reason=llm_error attempts=3',
+      );
+      expect(h.sent).toHaveLength(0);
+      expect(eventsOf(h, 'proactive:skipped')).toHaveLength(3);
+    } finally {
+      log.mockRestore();
+    }
+  });
+
+  it('requeues llm_error from a direct generate into the delayed queue', async () => {
+    const log = vi.spyOn(console, 'log').mockImplementation(() => {});
+    try {
+      const h = makeHarness({
+        slice: generateSlice(),
+        llm: new StubLlm(async () => {
+          throw new Error('provider down');
+        }),
+      });
+      const session = h.userSession('hi');
+      const now = atLocal(12, 30);
+
+      await h.tick(session, now);
+      expect(h.queue.size(session.id)).toBe(1);
+      expect(h.queue.entries(session.id)[0]?.attempts).toBe(1);
+      expect(h.queue.entries(session.id)[0]?.retryAfter).toBe(now + 10_000);
+      expect(h.llm.complete).toHaveBeenCalledTimes(1);
+
+      await h.tick(session, now + 1_500);
+      expect(h.llm.complete).toHaveBeenCalledTimes(1);
+
+      // Once the provider recovers, the stub promotes and delivers normally.
+      h.llm.complete = vi.fn(async () => ({ content: 'recovered' }));
+      await h.tick(session, now + 10_000);
+      expect(h.sent).toEqual([{ sessionId: session.id, content: 'recovered' }]);
+      expect(h.queue.size(session.id)).toBe(0);
+    } finally {
+      log.mockRestore();
+    }
+  });
+
+  it('logs other skipped reasons and keeps dropping them', async () => {
+    const log = vi.spyOn(console, 'log').mockImplementation(() => {});
+    try {
+      const h = makeHarness({
+        slice: generateSlice(),
+        llm: new StubLlm(async () => ({ content: 'SKIP' })),
+      });
+      const session = h.userSession('hi');
+      await h.tick(session, atLocal(12, 30));
+
+      expect(log.mock.calls.flat().join('\n')).toContain(
+        '[proactive-chat] skipped reason=skip_sentinel score=',
+      );
+      expect(h.queue.size(session.id)).toBe(0);
+      expect(h.sent).toHaveLength(0);
+    } finally {
+      log.mockRestore();
+    }
+  });
+
   it('delegates a promoted stub without an LLM call (event-bus fallback path)', async () => {
     const h = makeHarness({ slice: generateSlice({ delivery: { mode: 'delegate' } }) });
     const session = h.userSession('hi');

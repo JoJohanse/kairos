@@ -65,6 +65,10 @@ export interface HeldStub {
   /** Most recently observed score (initialized at enqueue, refreshed on re-score). */
   scoreAtEnqueue: number;
   breakdown: DecisionBreakdown;
+  /** Failed LLM generation attempts for this stub (used for llm_error retry backoff). */
+  attempts?: number;
+  /** Earliest timestamp at which a retry may be promoted (ms since epoch). */
+  retryAfter?: number;
 }
 
 /** A generated, not-yet-sent (or just-sent) proactive thought. */

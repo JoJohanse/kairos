@@ -415,11 +415,12 @@ export class Heartbeat {
             ? 0
             : Number.POSITIVE_INFINITY;
       const rescored = queue.rescore(session.id, decision.score, promotionThreshold);
-      if (rescored.promoted.length > 0) {
+      const promoted = this.#promotableStubs(session.id, rescored.promoted, now);
+      if (promoted.length > 0) {
         // Never deliver more than one proactive message per tick: extras go back.
         const reenqueueExtras = (): void => {
-          for (let i = 1; i < rescored.promoted.length; i += 1) {
-            const remaining = rescored.promoted[i];
+          for (let i = 1; i < promoted.length; i += 1) {
+            const remaining = promoted[i];
             if (remaining) queue.enqueue(remaining);
           }
         };
@@ -434,8 +435,10 @@ export class Heartbeat {
         reenqueueExtras();
         if (result === undefined) return;
         if (result.kind === 'skipped') {
-          // The stub is dropped (already removed by `rescore`).
-          this.#emitSkipped(session.id, result.reason);
+          this.#handleSkipped(session.id, result.reason, result.detail, decision.score, now, {
+            stub: promoted[0],
+            breakdown: decision.breakdown,
+          });
           return;
         }
         await this.#deliver(result.candidate, deliveryInfo);
@@ -476,7 +479,12 @@ export class Heartbeat {
       if (this.#deps.isStopped()) return;
       if (result === undefined) return;
       if (result.kind === 'skipped') {
-        this.#emitSkipped(session.id, result.reason);
+        // No stub existed: a transient llm_error still gets a stub with attempts=1
+        // so the next tick goes through rescore/backoff instead of hammering the
+        // provider every 1.5s.
+        this.#handleSkipped(session.id, result.reason, result.detail, decision.score, now, {
+          breakdown: decision.breakdown,
+        });
         return;
       }
       await this.#deliver(result.candidate, deliveryInfo);
@@ -767,7 +775,11 @@ export class Heartbeat {
       if (this.#deps.isStopped()) return;
       if (result === undefined) return;
       if (result.kind === 'skipped') {
-        this.#emitSkipped(session.id, result.reason);
+        // The `utility` policy has no HOLD/stub promotion path, so an llm_error
+        // is logged here without leaving a stub that would never be rescored.
+        this.#handleSkipped(session.id, result.reason, result.detail, synthetic.score, now, {
+          requeue: false,
+        });
         return;
       }
       // The candidate rides through to `#deliver`, which is the only place that
@@ -1408,6 +1420,85 @@ export class Heartbeat {
   #emitSkipped(sessionId: string, reason: string): void {
     this.#deps.emit('proactive:skipped', { sessionId, reason });
   }
+
+  /**
+   * Hold back promoted stubs that are still inside their `llm_error` retry
+   * backoff, returning them to the queue with `attempts`/`retryAfter` intact.
+   * Ordinary HOLD stubs (no `retryAfter`) pass straight through.
+   */
+  #promotableStubs(
+    sessionId: string,
+    promoted: readonly HeldStub[],
+    now: number,
+  ): HeldStub[] {
+    const ready: HeldStub[] = [];
+    for (const stub of promoted) {
+      if (stub.retryAfter !== undefined && stub.retryAfter > now) {
+        this.#deps.queue.enqueue(stub);
+      } else {
+        ready.push(stub);
+      }
+    }
+    return ready;
+  }
+
+  /**
+   * Handle a vetoed thought generation: emit the event, log one line, and for a
+   * transient `llm_error` re-enqueue the stub with exponential backoff.
+   *
+   * Up to two retries are allowed (`attempts` 1 and 2); on the third failure the
+   * stub is dropped with a `dropped` line. Other veto reasons (`empty_response`,
+   * `skip_sentinel`) keep their existing drop behaviour, just with a log line.
+   */
+  #handleSkipped(
+    sessionId: string,
+    reason: string,
+    detail: string | undefined,
+    score: number,
+    now: number,
+    options: {
+      stub?: HeldStub;
+      breakdown?: DecisionBreakdown;
+      requeue?: boolean;
+    } = {},
+  ): void {
+    this.#emitSkipped(sessionId, reason);
+    const suffix = detail === undefined ? '' : ` detail=${sanitizeDetail(detail)}`;
+    console.log(`[proactive-chat] skipped reason=${reason} score=${score.toFixed(4)}${suffix}`);
+    if (reason !== 'llm_error' || options.requeue === false) return;
+
+    const attempts = (options.stub?.attempts ?? 0) + 1;
+    if (attempts >= 3) {
+      console.log(
+        `[proactive-chat] dropped reason=llm_error attempts=${attempts} score=${score.toFixed(4)}`,
+      );
+      return;
+    }
+    if (options.breakdown === undefined) return;
+    const backoffMs = 10_000 * 2 ** (attempts - 1);
+    const stub: HeldStub = {
+      sessionId,
+      enqueuedAt: options.stub?.enqueuedAt ?? now,
+      scoreAtEnqueue: score,
+      breakdown: options.breakdown,
+      attempts,
+      retryAfter: now + backoffMs,
+    };
+    const accepted = this.#deps.queue.enqueue(stub);
+    console.log(
+      `[proactive-chat] requeued reason=llm_error attempts=${attempts} ` +
+        `backoffMs=${backoffMs} accepted=${accepted} score=${score.toFixed(4)}`,
+    );
+  }
+}
+
+/** Strip token-like strings and newlines from an LLM error before logging it. */
+function sanitizeDetail(detail: string): string {
+  return detail
+    .replace(/[A-Za-z0-9_-]{24,}/g, '[redacted]')
+    .replace(/\s+/g, ' ')
+    .trim()
+    .slice(0, 160);
 }
 
 /** Outcome the gate answer mapped to, plus the rule that fired. */
