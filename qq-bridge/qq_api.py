@@ -1,7 +1,9 @@
 """Outbound QQ Bot REST API (api.sgroup.qq.com), with 4000-character chunking."""
 from __future__ import annotations
 
+import hashlib
 import logging
+import os
 import time
 import uuid
 from typing import Any, List, Optional
@@ -13,6 +15,11 @@ from config import BridgeConfig, MSG_TYPE_MARKDOWN, MSG_TYPE_TEXT, USER_AGENT
 from qq_token import TokenManager
 
 logger = logging.getLogger("alma-qq-bridge.qq_api")
+
+MSG_TYPE_MEDIA = 7
+MEDIA_TYPE_VOICE = 3
+FILE_UPLOAD_TIMEOUT = 120.0
+MD5_10M_SIZE = 10_002_432
 
 
 class QQApiError(RuntimeError):
@@ -62,7 +69,8 @@ class QQRestClient:
             raise QQApiError(f"QQ API non-object response on {path}")
         code = data.get("code")
         if code not in (None, 0, "0"):
-            raise QQApiError(f"QQ API business error code={code} on {path}")
+            detail = str(data.get("message", ""))[:200]
+            raise QQApiError(f"QQ API business error code={code} on {path}: {detail}")
         return data
 
     @staticmethod
@@ -71,6 +79,139 @@ class QQRestClient:
             raise ValueError(f"unsupported target kind: {kind}")
         collection = "users" if kind == "c2c" else "groups"
         return f"/v2/{collection}/{target_id}/messages"
+
+    @staticmethod
+    def _collection(kind: str) -> str:
+        if kind not in ("c2c", "group"):
+            raise ValueError(f"unsupported target kind: {kind}")
+        return "users" if kind == "c2c" else "groups"
+
+    @staticmethod
+    def _file_hashes(path: str, file_size: int) -> dict[str, str]:
+        """Compute md5, sha1 and md5_10m in one pass (matches Hermes qqbot upload)."""
+        md5, sha1, md5_10m = hashlib.md5(), hashlib.sha1(), hashlib.md5()
+        need_10m = file_size > MD5_10M_SIZE
+        bytes_read = 0
+        with open(path, "rb") as fh:
+            while chunk := fh.read(65536):
+                md5.update(chunk)
+                sha1.update(chunk)
+                if need_10m and (remaining := MD5_10M_SIZE - bytes_read) > 0:
+                    md5_10m.update(chunk[:remaining])
+                bytes_read += len(chunk)
+        full_md5 = md5.hexdigest()
+        return {
+            "md5": full_md5,
+            "sha1": sha1.hexdigest(),
+            "md5_10m": md5_10m.hexdigest() if need_10m else full_md5,
+        }
+
+    async def _put_presigned(self, url: str, data: bytes) -> int:
+        """PUT one part directly to the COS pre-signed URL (no bot auth headers)."""
+        try:
+            resp = await self._http().put(
+                url, content=data, headers={"Content-Length": str(len(data))},
+                timeout=FILE_UPLOAD_TIMEOUT,
+            )
+        except Exception as exc:
+            raise QQApiError(f"COS PUT transport error: {type(exc).__name__}") from exc
+        if not (200 <= resp.status_code < 300):
+            raise QQApiError(f"COS PUT HTTP {resp.status_code}")
+        return resp.status_code
+
+    async def _upload_media(
+        self, kind: str, target_id: str, path: str, file_type: int = MEDIA_TYPE_VOICE,
+    ) -> str:
+        """Chunked QQ media upload (prepare -> COS PUT + part_finish -> files complete).
+
+        Mirrors Hermes qqbot ChunkedUploader; returns ``file_info`` for a msg_type=7
+        RichMedia message. Active/passive media messages are kept separate from text.
+        """
+        if not os.path.isabs(path) or not os.path.isfile(path):
+            raise QQApiError(f"media file not found or not absolute: {path}")
+        file_size = os.path.getsize(path)
+        if file_size <= 0:
+            raise QQApiError(f"media file is empty: {path}")
+        base = f"/v2/{self._collection(kind)}/{target_id}"
+        file_name = os.path.basename(path)
+        hashes = self._file_hashes(path, file_size)
+        prepare = await self._request("POST", base + "/upload_prepare", {
+            "file_type": file_type,
+            "file_name": file_name,
+            "file_size": file_size,
+            "md5": hashes["md5"],
+            "sha1": hashes["sha1"],
+            "md5_10m": hashes["md5_10m"],
+        })
+        src = prepare.get("data") if isinstance(prepare.get("data"), dict) else prepare
+        upload_id = str(src.get("upload_id", ""))
+        block_size = int(src.get("block_size", 0))
+        parts = src.get("parts") or src.get("part_list") or []
+        if not upload_id or not parts or block_size <= 0:
+            raise QQApiError("upload_prepare missing upload_id/parts/block_size")
+        logger.info(
+            "QQ upload_prepare ok: file=%s size=%d parts=%d block_size=%d",
+            file_name, file_size, len(parts), block_size,
+        )
+        for raw_part in parts:
+            if not isinstance(raw_part, dict):
+                continue
+            part_index = int(raw_part.get("part_index") or raw_part.get("index") or 0)
+            presigned_url = str(raw_part.get("presigned_url") or raw_part.get("url") or "")
+            part_block = int(raw_part.get("block_size", 0)) or block_size
+            if part_index < 1 or not presigned_url:
+                raise QQApiError(f"invalid part descriptor: index={part_index}")
+            offset = (part_index - 1) * block_size
+            length = min(part_block, file_size - offset)
+            if length <= 0:
+                continue
+            with open(path, "rb") as fh:
+                fh.seek(offset)
+                chunk = fh.read(length)
+            if len(chunk) != length:
+                raise QQApiError(f"short read on media part {part_index}")
+            part_md5 = hashlib.md5(chunk).hexdigest()
+            put_status = await self._put_presigned(presigned_url, chunk)
+            finish = await self._request("POST", base + "/upload_part_finish", {
+                "upload_id": upload_id,
+                "part_index": part_index,
+                "block_size": length,
+                "md5": part_md5,
+            })
+            logger.info(
+                "QQ upload part %d/%d: cos_put=%d part_finish=%s",
+                part_index, len(parts), put_status, finish.get("code", 0),
+            )
+        complete = await self._request("POST", base + "/files", {
+            "upload_id": upload_id,
+            "srv_send_msg": False,
+        })
+        complete_data = complete.get("data") if isinstance(complete.get("data"), dict) else complete
+        file_info = complete.get("file_info") or complete_data.get("file_info")
+        if not file_info:
+            raise QQApiError("QQ upload complete returned no file_info")
+        logger.info("QQ upload complete ok: file=%s upload_id=%s", file_name, upload_id)
+        return str(file_info)
+
+    async def send_voice(
+        self,
+        kind: str,
+        target_id: str,
+        path: str,
+        msg_id: Optional[str] = None,
+    ) -> List[str]:
+        """Upload a local audio file and send it as native QQ voice (msg_type=7)."""
+        file_info = await self._upload_media(kind, target_id, path, MEDIA_TYPE_VOICE)
+        body: dict[str, Any] = {
+            "msg_type": MSG_TYPE_MEDIA,
+            "media": {"file_info": file_info},
+            "msg_seq": next_msg_seq(),
+        }
+        if msg_id:
+            body["msg_id"] = msg_id
+        data = await self._request("POST", self.messages_path(kind, target_id), body)
+        logger.info("Sent voice to %s %s (msg_type=%d)", kind, target_id, MSG_TYPE_MEDIA)
+        return [str(data.get("id", ""))]
 
     async def send_text(
         self,

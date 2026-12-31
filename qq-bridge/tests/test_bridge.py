@@ -1,5 +1,6 @@
 import asyncio
 import json
+from pathlib import Path
 
 import httpx
 import pytest
@@ -415,3 +416,175 @@ def test_go_streaming_assistant_reply_is_not_truncated(tmp_path, monkeypatch):
             await client.aclose()
 
     asyncio.run(run())
+
+
+def make_voice_bridge(tmp_path: Path, monkeypatch):
+    """Bridge with a mock QQ API supporting chunked media upload (no Alma calls expected)."""
+    import bridge as bridge_module
+
+    audio_dir = tmp_path / "audio"
+    audio_dir.mkdir(exist_ok=True)
+    monkeypatch.setattr(bridge_module, "MEDIA_ALLOWED_ROOTS", (str(tmp_path),))
+    monkeypatch.setattr(bridge_module, "VOICE_CACHE_DIR", str(audio_dir))
+    state = {"qq_requests": [], "alma_sends": [], "created": 0, "cos_puts": 0, "messages": []}
+
+    def handler(request):
+        host = request.url.host
+        if host == "bots.qq.com":
+            return httpx.Response(200, json={"access_token": "test-token", "expires_in": 7200})
+        if host == "cos.test":
+            state["cos_puts"] += 1
+            return httpx.Response(200, json={})
+        if host == "api.sgroup.qq.com":
+            body = json.loads(request.content)
+            path = request.url.path
+            state["qq_requests"].append((path, body))
+            if path.endswith("/upload_prepare"):
+                return httpx.Response(200, json={"data": {
+                    "upload_id": "upload-1", "block_size": 1024,
+                    "parts": [{"part_index": 1, "presigned_url": "https://cos.test/part1", "block_size": 1024}],
+                }})
+            if path.endswith("/upload_part_finish") or path.endswith("/files"):
+                return httpx.Response(200, json={"code": 0, "file_info": "file-info-1"})
+            return httpx.Response(200, json={"id": f"sent-{len(state['qq_requests'])}"})
+        if host == "127.0.0.1":
+            if request.method == "POST" and request.url.path == "/api/threads":
+                state["created"] += 1
+                return httpx.Response(200, json={"id": "thread-1"})
+            if request.method == "POST" and request.url.path.endswith("/send"):
+                text = json.loads(request.content)["text"]
+                state["alma_sends"].append(text)
+                state["messages"].append({"id": f"u-{len(state['messages'])}", "role": "user", "content": text})
+                state["messages"].append(
+                    {"id": f"a-{len(state['messages'])}", "role": "assistant", "content": "alma 回复", "status": "completed"}
+                )
+                return httpx.Response(200, json={"ok": True})
+            if request.method == "GET" and request.url.path.endswith("/messages"):
+                return httpx.Response(200, json=state["messages"])
+        return httpx.Response(404)
+
+    client = httpx.AsyncClient(transport=httpx.MockTransport(handler))
+    config = make_config()
+    tokens = TokenManager(config.app_id, config.client_secret, client=client)
+    alma = AlmaClient(config.alma_base_url, client=client, poll_interval=0.001)
+    qq_api = QQRestClient(config, tokens, client=client)
+    store = ThreadMappingStore(str(tmp_path / "threads.json"), create_thread=alma.create_thread)
+    bridge = QQAlmaBridge(config, tokens, qq_api, alma, store)
+    return bridge, state, audio_dir, client
+
+
+def test_parse_voice_triggers():
+    import bridge as bridge_module
+
+    assert bridge_module.parse_voice_triggers(None) == ("语音",)
+    assert bridge_module.parse_voice_triggers("") == ()
+    for off in ("0", "off", "FALSE", "none", "disabled"):
+        assert bridge_module.parse_voice_triggers(off) == ()
+    assert bridge_module.parse_voice_triggers("语音,重听，再来") == ("语音", "重听", "再来")
+
+
+def test_voice_trigger_replays_today_audio_without_alma_turn(tmp_path, monkeypatch):
+    import time
+
+    today = time.strftime("%Y-%m-%d")
+    bridge, state, audio_dir, client = make_voice_bridge(tmp_path, monkeypatch)
+    (audio_dir / f"daily_finance_{today}.mp3").write_bytes(b"\xff\xfb\x90\x00" * 300)
+
+    async def run():
+        try:
+            sent = await bridge.handle_event(
+                "C2C_SINGLE_MESSAGE",
+                {"id": "voice-1", "author": {"user_openid": ALLOWED_QQ}, "content": " 语音 "},
+            )
+            assert sent == ["sent-4"]  # prepare, part_finish, files, messages
+            assert state["alma_sends"] == []
+            assert state["created"] == 0
+            assert state["cos_puts"] == 1
+            prepare = next(b for p, b in state["qq_requests"] if p.endswith("/upload_prepare"))
+            assert prepare["file_name"] == f"daily_finance_{today}.mp3"
+            msg = next(b for p, b in state["qq_requests"] if p.endswith("/messages"))
+            assert msg["msg_type"] == 7
+            assert msg["media"] == {"file_info": "file-info-1"}
+            assert state["qq_requests"][-1][0] == f"/v2/users/{ALLOWED_QQ}/messages"
+        finally:
+            await client.aclose()
+
+    asyncio.run(run())
+
+
+def test_voice_trigger_missing_audio_replies_hint(tmp_path, monkeypatch):
+    bridge, state, _audio_dir, client = make_voice_bridge(tmp_path, monkeypatch)
+
+    async def run():
+        try:
+            sent = await bridge.handle_event(
+                "C2C_SINGLE_MESSAGE",
+                {"id": "voice-2", "author": {"user_openid": ALLOWED_QQ}, "content": "语音"},
+            )
+            assert sent == ["sent-1"]
+            assert state["alma_sends"] == []
+            assert state["created"] == 0
+            path, body = state["qq_requests"][0]
+            assert path == f"/v2/users/{ALLOWED_QQ}/messages"
+            assert body["markdown"]["content"] == "今天的语音还没生成"
+            assert body["msg_id"] == "voice-2"
+        finally:
+            await client.aclose()
+
+    asyncio.run(run())
+
+
+def test_voice_trigger_env_switch_and_non_trigger(tmp_path, monkeypatch):
+    import time
+
+    today = time.strftime("%Y-%m-%d")
+    bridge, state, audio_dir, client = make_voice_bridge(tmp_path, monkeypatch)
+    (audio_dir / f"daily_finance_{today}.mp3").write_bytes(b"\xff\xfb\x90\x00" * 300)
+
+    async def run():
+        try:
+            # Default triggers do not swallow "语音播报": it goes to Alma as usual.
+            await bridge.handle_event(
+                "C2C_SINGLE_MESSAGE",
+                {"id": "msg-other", "author": {"user_openid": ALLOWED_QQ}, "content": "语音播报"},
+            )
+            assert state["alma_sends"] == ["语音播报"]
+            assert state["created"] == 1
+        finally:
+            await client.aclose()
+
+    asyncio.run(run())
+
+    # Disabled via env: "语音" goes to Alma instead of the shortcut.
+    monkeypatch.setenv("ALMA_QQ_BRIDGE_VOICE_TRIGGER", "off")
+    bridge_off, state_off, _audio_dir, client_off = make_voice_bridge(tmp_path, monkeypatch)
+
+    async def run_off():
+        try:
+            await bridge_off.handle_event(
+                "C2C_SINGLE_MESSAGE",
+                {"id": "msg-off", "author": {"user_openid": ALLOWED_QQ}, "content": "语音"},
+            )
+            assert state_off["alma_sends"] == ["语音"]
+        finally:
+            await client_off.aclose()
+
+    asyncio.run(run_off())
+
+    # Custom trigger word via env replaces the default.
+    monkeypatch.setenv("ALMA_QQ_BRIDGE_VOICE_TRIGGER", "重听,语音")
+    bridge_custom, state_custom, _audio_dir, client_custom = make_voice_bridge(tmp_path, monkeypatch)
+
+    async def run_custom():
+        try:
+            await bridge_custom.handle_event(
+                "C2C_SINGLE_MESSAGE",
+                {"id": "msg-custom", "author": {"user_openid": ALLOWED_QQ}, "content": "重听"},
+            )
+            assert state_custom["alma_sends"] == []
+            assert any(p.endswith("/messages") and b.get("msg_type") == 7
+                       for p, b in state_custom["qq_requests"])
+        finally:
+            await client_custom.aclose()
+
+    asyncio.run(run_custom())
