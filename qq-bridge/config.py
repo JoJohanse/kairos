@@ -1,6 +1,6 @@
 """Configuration loading for the QQ -> Alma bridge.
 
-Credentials are read from the environment and (by default) /root/.hermes/.env
+Credentials are read from the environment and (by default) /root/alma-shared/.env
 without modifying that file. Secret values are never logged or echoed.
 """
 from __future__ import annotations
@@ -16,7 +16,7 @@ from typing import Dict, Iterable, Mapping, Optional
 TOKEN_URL = "https://bots.qq.com/app/getAppAccessToken"
 API_BASE = "https://api.sgroup.qq.com"
 GATEWAY_PATH = "/gateway"
-DEFAULT_ENV_FILE = "/root/.hermes/.env"
+DEFAULT_ENV_FILE = "/root/alma-shared/.env"
 
 INTENTS = (1 << 25) | (1 << 30) | (1 << 12) | (1 << 26)
 USER_AGENT = "alma-qq-bridge/1.0"

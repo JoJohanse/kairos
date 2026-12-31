@@ -6,7 +6,7 @@ Wants=network-online.target
 [Service]
 Type=simple
 WorkingDirectory=/root/alma-qq-bridge
-Environment=ALMA_QQ_BRIDGE_ENV_FILE=/root/.hermes/.env
+Environment=ALMA_QQ_BRIDGE_ENV_FILE=/root/alma-shared/.env
 Environment=ALMA_BASE_URL=http://127.0.0.1:23001
 Environment=PUSH_HOST=127.0.0.1
 Environment=PUSH_PORT=23102

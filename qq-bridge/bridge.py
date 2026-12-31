@@ -20,11 +20,11 @@ logger = logging.getLogger("alma-qq-bridge.bridge")
 
 DEDUP_WINDOW_SECONDS = 300.0
 DEDUP_MAX_SIZE = 1000
-MEDIA_ALLOWED_ROOTS = ("/root/.hermes/cache", "/root/alma-cron-dispatch")
+MEDIA_ALLOWED_ROOTS = ("/root/alma-shared/cache", "/root/alma-cron-dispatch")
 VOICE_TRIGGER_ENV = "ALMA_QQ_BRIDGE_VOICE_TRIGGER"
 DEFAULT_VOICE_TRIGGERS = ("语音",)
 VOICE_TRIGGER_DISABLED = frozenset({"0", "off", "false", "no", "none", "disabled"})
-VOICE_CACHE_DIR = "/root/.hermes/cache/audio"
+VOICE_CACHE_DIR = "/root/alma-shared/cache/audio"
 DAILY_VOICE_NAME = "daily_finance_{date}.mp3"
 VOICE_MISSING_TEXT = "今天的语音还没生成"
 
