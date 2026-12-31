@@ -793,10 +793,12 @@ describe('ProactiveChatPlugin (integration)', () => {
       expect([...second.plugin.sendTimestamps(session.id)]).toEqual(savedSends);
       await second.runtime.stop();
 
-      // The session was never re-created in the second runtime (fresh UUIDs), so
-      // pruning at save time must drop it instead of re-persisting it forever.
+      // The session was never re-created in the second runtime, so `liveIds` is
+      // empty. Pruning against an empty live set would erase the restored HOLD
+      // queue and send history before the host has a chance to replay sessions;
+      // keep the persisted state instead.
       const persisted = readSnapshotFrom(dataDir);
-      expect(Object.keys(persisted.sessions)).not.toContain(session.id);
+      expect(Object.keys(persisted.sessions)).toContain(session.id);
     });
 
     it('drops a session removed at runtime from the next snapshot', () => {

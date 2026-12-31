@@ -983,6 +983,10 @@ export class ProactiveChatPlugin implements Plugin {
       const liveIds = ctx
         ? new Set(ctx.sessions.list().map((session) => session.id))
         : undefined;
+      // An empty live set means the host has not re-created any session yet
+      // (e.g. right after a restart). Pruning against it would erase every
+      // restored HOLD queue and reciprocity state before they can be ticked.
+      const pruneIds = liveIds !== undefined && liveIds.size > 0 ? liveIds : undefined;
       const sessions: Record<string, ProactivePersistedSession> = {};
       // Expired candidates and open loops are pruned before saving, so the
       // snapshot only ever carries proposals that can still fire (§6.5.2).
@@ -1001,7 +1005,7 @@ export class ProactiveChatPlugin implements Plugin {
         ...this.#rhythm.sessions(),
       ]);
       for (const sessionId of ids) {
-        if (liveIds && !liveIds.has(sessionId)) continue;
+        if (pruneIds && !pruneIds.has(sessionId)) continue;
         // `get` (not `peek`) evolves the stored state to `now` so the snapshot
         // and its `savedAt` stamp stay consistent for restore.
         const emotion = store.get(sessionId, now);
@@ -1055,6 +1059,9 @@ export class ProactiveChatPlugin implements Plugin {
         sessions,
       };
       storage.write(PROACTIVE_CHAT_STATE_NAME, snapshot);
+      console.log(
+        `[proactive-chat] save sessions=${Object.keys(sessions).length} live=${liveIds?.size ?? 0}`,
+      );
     } catch (error) {
       console.warn('[plugin] failed to persist proactive-chat state:', error);
     }

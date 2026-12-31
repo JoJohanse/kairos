@@ -303,9 +303,9 @@ describe('snapshot v2 and the v1 migration', () => {
     const snapshot = readSnapshot(dataDir);
     expect(snapshot?.version).toBe(2);
     // The legacy session is not in the kernel (the runtime never recreated it),
-    // so the save prunes it — the same rule `plugin.test.ts` pins. The migration
-    // itself is what the restore above proved.
-    expect(snapshot?.sessions['legacy']).toBeUndefined();
+    // so `liveIds` is empty. Restored state must survive the rewrite instead of
+    // being pruned away — the same rule `plugin.test.ts` pins.
+    expect(snapshot?.sessions['legacy']).toBeDefined();
   });
 
   it('refuses a version above the current one instead of guessing', async () => {
