@@ -1,6 +1,6 @@
 {
   "name": "kairos",
-  "version": "0.3.0",
+  "version": "0.3.1",
   "description": "Kernel for Autonomous Initiative and Response Orchestration System (KAIROS) — a plugin-based agent runtime.",
   "type": "module",
   "license": "SEE LICENSE IN LICENSE",
