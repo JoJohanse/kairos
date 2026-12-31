@@ -5,6 +5,7 @@ import hashlib
 import logging
 import os
 import time
+import urllib.parse
 import uuid
 from typing import Any, List, Optional
 
@@ -20,6 +21,8 @@ MSG_TYPE_MEDIA = 7
 MEDIA_TYPE_VOICE = 3
 FILE_UPLOAD_TIMEOUT = 120.0
 MD5_10M_SIZE = 10_002_432
+INBOUND_MEDIA_TIMEOUT = 15.0
+INBOUND_MEDIA_MAX_BYTES = 20 * 1024 * 1024
 
 
 class QQApiError(RuntimeError):
@@ -72,6 +75,54 @@ class QQRestClient:
             detail = str(data.get("message", ""))[:200]
             raise QQApiError(f"QQ API business error code={code} on {path}: {detail}")
         return data
+
+    async def download_inbound_media(
+        self,
+        url: str,
+        *,
+        timeout: float = INBOUND_MEDIA_TIMEOUT,
+        max_bytes: int = INBOUND_MEDIA_MAX_BYTES,
+    ) -> bytes:
+        """GET a QQ CDN inbound attachment using the existing QQBot token auth.
+
+        QQ media CDN requires ``Authorization: QQBot <token>`` (same token
+        manager as REST API calls). Never logs the signed URL or token.
+        """
+        if not isinstance(url, str) or not url.strip():
+            raise QQApiError("inbound media URL is empty")
+        clean = url.strip()
+        if clean.startswith("//"):
+            clean = "https:" + clean
+        parts = urllib.parse.urlsplit(clean)
+        if parts.scheme != "https" or not parts.netloc:
+            raise QQApiError("inbound media URL is not https")
+        headers = await self.tokens.auth_header()
+        headers.pop("Content-Type", None)
+        headers["User-Agent"] = USER_AGENT
+        try:
+            resp = await self._http().get(clean, headers=headers, timeout=timeout)
+        except Exception as exc:
+            raise QQApiError(f"inbound media transport error: {type(exc).__name__}") from exc
+        if resp.status_code == 401:
+            self.tokens.invalidate()
+            raise QQApiError("inbound media HTTP 401 (token invalidated)")
+        if resp.status_code >= 400:
+            raise QQApiError(f"inbound media HTTP {resp.status_code}")
+        declared = resp.headers.get("Content-Length", "")
+        if declared.isdigit() and int(declared) > max_bytes:
+            await resp.aclose()
+            raise QQApiError(f"inbound media Content-Length={declared} exceeds {max_bytes}")
+        chunks: List[bytes] = []
+        total = 0
+        try:
+            async for chunk in resp.aiter_bytes(65536):
+                total += len(chunk)
+                if total > max_bytes:
+                    raise QQApiError(f"inbound media exceeds {max_bytes} bytes")
+                chunks.append(chunk)
+        finally:
+            await resp.aclose()
+        return b"".join(chunks)
 
     @staticmethod
     def messages_path(kind: str, target_id: str) -> str:

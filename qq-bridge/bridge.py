@@ -4,6 +4,7 @@ from __future__ import annotations
 import asyncio
 import logging
 import os
+import re
 import time
 from typing import Any, Dict, List, Optional, Tuple
 
@@ -27,6 +28,80 @@ VOICE_TRIGGER_DISABLED = frozenset({"0", "off", "false", "no", "none", "disabled
 VOICE_CACHE_DIR = "/root/alma-shared/cache/audio"
 DAILY_VOICE_NAME = "daily_finance_{date}.mp3"
 VOICE_MISSING_TEXT = "今天的语音还没生成"
+INBOUND_IMAGE_DIR = "/root/alma-shared/cache/images"
+INBOUND_IMAGE_MAX_BYTES = 20 * 1024 * 1024
+INBOUND_IMAGE_DOWNLOAD_TIMEOUT = 15.0
+INBOUND_IMAGE_MAX_CONCURRENCY = 2
+INBOUND_IMAGE_MAX_ATTACHMENTS = 4
+INBOUND_IMAGE_ENABLED_ENV = "ALMA_QQ_BRIDGE_INBOUND_IMAGE"
+INBOUND_IMAGE_CONTENT_TYPES = {
+    "image/jpeg": ".jpg",
+    "image/jpg": ".jpg",
+    "image/png": ".png",
+    "image/gif": ".gif",
+    "image/webp": ".webp",
+    "image/bmp": ".bmp",
+    "image/tiff": ".tiff",
+    "image/heic": ".heic",
+    "image/avif": ".avif",
+}
+IMAGE_FILENAME_EXTS = frozenset(
+    {".jpg", ".jpeg", ".png", ".gif", ".webp", ".bmp", ".tiff", ".heic", ".avif"}
+)
+
+
+def parse_inbound_images_enabled(raw: Optional[str]) -> bool:
+    """Parse ALMA_QQ_BRIDGE_INBOUND_IMAGE (default enabled; 0/off/false disables)."""
+    if raw is None:
+        return True
+    stripped = raw.strip().lower()
+    return stripped not in VOICE_TRIGGER_DISABLED
+
+
+def _sniff_image_ext(data: bytes) -> Optional[str]:
+    """Detect common image formats from magic bytes (QQ often reports content_type=file)."""
+    if data.startswith(b"\xff\xd8\xff"):
+        return ".jpg"
+    if data.startswith(b"\x89PNG\r\n\x1a\n"):
+        return ".png"
+    if data.startswith((b"GIF87a", b"GIF89a")):
+        return ".gif"
+    if len(data) >= 12 and data[:4] == b"RIFF" and data[8:12] == b"WEBP":
+        return ".webp"
+    if data.startswith(b"BM"):
+        return ".bmp"
+    return None
+
+
+def _attachment_image_ext(att: dict) -> Optional[str]:
+    ct = str(att.get("content_type") or "").strip().lower().split(";", 1)[0]
+    ext = INBOUND_IMAGE_CONTENT_TYPES.get(ct)
+    if ext:
+        return ext
+    fn_ext = os.path.splitext(str(att.get("filename") or "").strip())[1].lower()
+    if fn_ext in IMAGE_FILENAME_EXTS:
+        return ".jpg" if fn_ext == ".jpeg" else fn_ext
+    return None
+
+
+def _attachment_url(att: dict) -> Optional[str]:
+    """Prefer official `url`; tolerate protocol-relative URLs and URL-bearing file_info."""
+    raw = att.get("url")
+    if isinstance(raw, str) and raw.strip():
+        return raw.strip()
+    fi = att.get("file_info")
+    if isinstance(fi, dict):
+        for key in ("url", "download_url", "file_url"):
+            value = fi.get(key)
+            if isinstance(value, str) and value.strip():
+                return value.strip()
+    elif isinstance(fi, str) and fi.strip().startswith(("https://", "http://", "//")):
+        return fi.strip()
+    return None
+
+
+def _safe_msgid_token(msg_id: str) -> str:
+    return re.sub(r"[^A-Za-z0-9_-]", "_", str(msg_id or "msg"))[:80] or "msg"
 
 
 def parse_voice_triggers(raw: Optional[str]) -> Tuple[str, ...]:
@@ -108,6 +183,7 @@ class QQAlmaBridge:
         alma: AlmaClient,
         store: ThreadMappingStore,
         voice_triggers: Optional[Tuple[str, ...]] = None,
+        inbound_images_enabled: Optional[bool] = None,
     ) -> None:
         self.config = config
         self.tokens = tokens
@@ -120,6 +196,11 @@ class QQAlmaBridge:
             self.voice_triggers = parse_voice_triggers(voice_triggers)
         else:
             self.voice_triggers = tuple(voice_triggers)
+        self.inbound_images_enabled = (
+            parse_inbound_images_enabled(os.getenv(INBOUND_IMAGE_ENABLED_ENV))
+            if inbound_images_enabled is None
+            else bool(inbound_images_enabled)
+        )
         self._dedup = MessageDeduplicator()
         self._user_locks: Dict[str, asyncio.Lock] = {}
 
@@ -135,7 +216,7 @@ class QQAlmaBridge:
 
     @staticmethod
     def parse_inbound(event_type: str, d: dict) -> Optional[dict]:
-        """Extract qq, target kind/id, text and inbound msg_id from a QQ event."""
+        """Extract qq, target kind/id, text, attachments and msg_id from a QQ event."""
         if not isinstance(d, dict):
             return None
         author = d.get("author") if isinstance(d.get("author"), dict) else {}
@@ -152,13 +233,90 @@ class QQAlmaBridge:
             return None
         if not qq or not target_id:
             return None
+        raw_attachments = d.get("attachments")
+        attachments = (
+            [a for a in raw_attachments if isinstance(a, dict)]
+            if isinstance(raw_attachments, list)
+            else []
+        )
         return {
             "qq": qq,
             "kind": kind,
             "target_id": target_id,
             "text": text.strip(),
+            "attachments": attachments,
             "msg_id": msg_id,
         }
+
+    async def download_inbound_images(
+        self, attachments: List[dict], msg_id: str
+    ) -> List[str]:
+        """Download QQ inbound image attachments to /root/alma-shared/cache/images/<date>/.
+
+        Concurrency is capped at 2; a single failure is logged and skipped without
+        aborting the other attachments or the message itself.
+        """
+        if not self.inbound_images_enabled:
+            return []
+        candidates = [a for a in attachments if isinstance(a, dict)][:INBOUND_IMAGE_MAX_ATTACHMENTS]
+        if not candidates:
+            return []
+        sem = asyncio.Semaphore(INBOUND_IMAGE_MAX_CONCURRENCY)
+        token = _safe_msgid_token(msg_id)
+        day = time.strftime("%Y-%m-%d")
+        out_dir = os.path.join(INBOUND_IMAGE_DIR, day)
+
+        async def one(idx: int, att: dict) -> Optional[str]:
+            async with sem:
+                url = _attachment_url(att)
+                if not url:
+                    reason = "file_info_no_url" if att.get("file_info") else "no_url"
+                    logger.info("[inbound-image] msg=%s fail reason=%s", msg_id, reason)
+                    return None
+                ext = _attachment_image_ext(att)
+                try:
+                    data = await self.qq_api.download_inbound_media(
+                        url,
+                        timeout=INBOUND_IMAGE_DOWNLOAD_TIMEOUT,
+                        max_bytes=INBOUND_IMAGE_MAX_BYTES,
+                    )
+                except Exception as exc:
+                    logger.info("[inbound-image] msg=%s fail reason=%s", msg_id, str(exc)[:120])
+                    return None
+                if not data:
+                    logger.info("[inbound-image] msg=%s fail reason=empty_body", msg_id)
+                    return None
+                if len(data) > INBOUND_IMAGE_MAX_BYTES:
+                    logger.info("[inbound-image] msg=%s fail reason=too_large", msg_id)
+                    return None
+                sniffed = _sniff_image_ext(data)
+                final_ext = sniffed or ext
+                if final_ext is None:
+                    logger.info("[inbound-image] msg=%s fail reason=non_image", msg_id)
+                    return None
+                try:
+                    os.makedirs(out_dir, exist_ok=True)
+                    path = os.path.join(out_dir, f"{token}_{idx}{final_ext}")
+                    with open(path, "wb") as fh:
+                        fh.write(data)
+                except OSError as exc:
+                    logger.info("[inbound-image] msg=%s fail reason=write_%s", msg_id, type(exc).__name__)
+                    return None
+                logger.info("[inbound-image] msg=%s ok=%s size=%d", msg_id, path, len(data))
+                return path
+
+        results = await asyncio.gather(*(one(i, a) for i, a in enumerate(candidates)))
+        return [p for p in results if p]
+
+    @staticmethod
+    def _append_image_paths(text: str, paths: List[str]) -> str:
+        if not paths:
+            return text
+        tag = "[图片: " + ", ".join(paths) + "]"
+        if not text.strip():
+            suffix = "一张图" if len(paths) == 1 else f"{len(paths)} 张图"
+            return f"{tag}（用户发了{suffix}，无文字）"
+        return f"{text}\n\n{tag}"
 
     async def handle_event(self, event_type: str, d: dict) -> Optional[List[str]]:
         """Process one inbound WS dispatch; returns sent QQ message ids (or None)."""
@@ -174,12 +332,17 @@ class QQAlmaBridge:
         if not self.is_allowed(qq):
             logger.info("Ignored message from non-allowlisted QQ user")
             return None
-        text = parsed["text"]
+        original_text = parsed["text"]
+        text = original_text
+        attachments = parsed.get("attachments") or []
+        if attachments and self.inbound_images_enabled:
+            paths = await self.download_inbound_images(attachments, msg_id)
+            text = self._append_image_paths(text, paths)
         if not text:
             return None
 
         async with self._lock_for(qq):
-            if self._is_voice_trigger(text):
+            if self._is_voice_trigger(original_text):
                 return await self._handle_voice_trigger(parsed, msg_id=msg_id or None)
             rec = await self.store.get_or_create(
                 qq,
