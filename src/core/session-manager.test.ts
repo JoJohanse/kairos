@@ -43,6 +43,29 @@ describe('SessionManager', () => {
     expect(manager.idleDurationMs(session.id)).toBe(5_000);
   });
 
+  it('appendMessage honours an explicit historical timestamp', () => {
+    let now = 10_000;
+    const manager = new SessionManager({ now: () => now });
+    const session = manager.create();
+    const historical = 1_000;
+
+    const message = manager.appendMessage(session.id, 'user', 'old turn', undefined, undefined, historical);
+
+    expect(message.timestamp).toBe(historical);
+    expect(session.lastActivityAt).toBe(historical);
+    expect(manager.idleDurationMs(session.id)).toBe(9_000);
+  });
+
+  it('appendMessage falls back to now for non-finite timestamps', () => {
+    const manager = new SessionManager({ now: () => 10_000 });
+    const session = manager.create();
+
+    const message = manager.appendMessage(session.id, 'user', 'hi', undefined, undefined, Number.NaN);
+
+    expect(message.timestamp).toBe(10_000);
+    expect(session.lastActivityAt).toBe(10_000);
+  });
+
   it('appendMessage throws for an unknown session', () => {
     const manager = new SessionManager();
     expect(() => manager.appendMessage('missing', 'user', 'hi')).toThrow(/unknown session/);

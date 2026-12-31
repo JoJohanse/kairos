@@ -83,6 +83,11 @@ export class SessionManager {
    * knows and re-feeding the same message is idempotent. Omitted or blank ids
    * keep the generated UUID.
    *
+   * `timestamp` lets a host replay a historical message with its original
+   * timestamp (ms since epoch), so `lastActivityAt` and silence calculations
+   * reflect when the turn really happened rather than the replay moment.
+   * Omitted or non-finite values keep `#now()`.
+   *
    * @throws If the session does not exist.
    */
   appendMessage(
@@ -91,22 +96,24 @@ export class SessionManager {
     content: string,
     metadata?: MessageMetadata,
     id?: string,
+    timestamp?: number,
   ): Message {
     const session = this.#sessions.get(sessionId);
     if (!session) {
       throw new Error(`SessionManager: unknown session "${sessionId}"`);
     }
-    const timestamp = this.#now();
+    const timestampValue =
+      typeof timestamp === 'number' && Number.isFinite(timestamp) ? timestamp : this.#now();
     const message: Message = {
       id: id !== undefined && id.trim() !== '' ? id : randomUUID(),
       sessionId,
       role,
       content,
-      timestamp,
+      timestamp: timestampValue,
       ...(metadata === undefined ? {} : { metadata: { ...metadata } }),
     };
     session.messages.push(message);
-    session.lastActivityAt = timestamp;
+    session.lastActivityAt = timestampValue;
     // Observable side effect: emitted only after the message is stored so
     // subscribers always observe durable state.
     this.#eventBus?.emit('message:appended', { message });

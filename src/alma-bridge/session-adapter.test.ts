@@ -131,6 +131,19 @@ describe('AlmaSessionAdapter', () => {
     expect(bundle?.stimuli).toEqual(['alma-msg-abc', 'alma-msg-reply']);
   });
 
+  it('propagates historical Alma row timestamps to session.lastActivityAt', () => {
+    const sessions = new SessionManager({ now: () => 1_700_000_000_000 });
+    const send = vi.fn(async () => sessions.getOrCreate('s1').messages[0]!);
+    const adapter = new AlmaSessionAdapter({ sessions, send });
+    const historical = 1_699_996_000_000;
+
+    const ingested = adapter.ingest('s1', almaRow({ timestamp: new Date(historical).toISOString() }));
+    expect(ingested.ok).toBe(true);
+    if (ingested.ok) expect(ingested.message.timestamp).toBe(historical);
+    expect(sessions.get('s1')?.lastActivityAt).toBe(historical);
+    expect(sessions.idleDurationMs('s1')).toBe(4_000_000);
+  });
+
   it('deduplicates replays by stable id', () => {
     const sessions = new SessionManager();
     const send = vi.fn(async () => sessions.getOrCreate('s1').messages[0]!);

@@ -258,6 +258,7 @@ export class AlmaSessionAdapter {
       parsed.content,
       Object.keys(metadata).length > 0 ? metadata : undefined,
       parsed.id,
+      parsed.timestamp,
     );
     this.#mark(sessionId, parsed.id);
     return { ok: true, message };

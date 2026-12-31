@@ -11,7 +11,7 @@
  * Zero dependencies beyond node builtins. Run with `node scripts/test-daemon-boot.mjs`.
  */
 import { spawn } from 'node:child_process';
-import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { mkdtempSync, readFileSync, rmSync, unlinkSync, writeFileSync } from 'node:fs';
 import { createServer } from 'node:http';
 import { tmpdir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
@@ -207,6 +207,8 @@ const main = async () => {
       `sessions=${Object.keys(snap1.sessions || {}).length}`);
 
     // (b) Restart with advanced poll-state and no new messages: replay rebuilds session.
+    // Drop the snapshot so the new queue/emotion state comes solely from replay.
+    unlinkSync(join(dataDir, 'proactive-chat.json'));
     const boot2 = await bootOnce(
       'boot2', configPath, threadMapPath, almaPort,
       (ls) => ls.some((l) => l.includes('[kairos-boot]')) && ls.some((l) => l.includes('[proactive-chat] save')),
@@ -216,6 +218,11 @@ const main = async () => {
     const snap2 = readSnapshot();
     check('b. snapshot not pruned to {}', Object.keys(snap2.sessions || {}).includes(threadId),
       `sessions=${Object.keys(snap2.sessions || {}).length}`);
+    const replayStub = Object.values(snap2.sessions?.[threadId]?.queue ?? {})[0];
+    const replaySilence = replayStub?.breakdown?.silenceMinutes;
+    check('b. replay preserves historical silence (not now)',
+      typeof replaySilence === 'number' && replaySilence > 55 && replaySilence < 80,
+      `silenceMinutes=${replaySilence}`);
 
     // (c) Third boot: sessions remain tickable; save keeps them.
     const boot3 = await bootOnce(
