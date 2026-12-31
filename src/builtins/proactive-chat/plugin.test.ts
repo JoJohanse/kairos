@@ -653,6 +653,27 @@ describe('ProactiveChatPlugin (integration)', () => {
       await runtime.stop();
     });
 
+    it('does not couple historical replayed user messages', async () => {
+      vi.setSystemTime(new Date(2026, 0, 15, 3, 0, 0));
+      const { runtime, plugin } = await boot({ slice: pluginSlice() });
+      const session = runtime.sessions.create();
+      const historicalAt = Date.now() - 3 * 3_600_000;
+
+      runtime.sessions.appendMessage(
+        session.id,
+        'user',
+        'replayed old turn',
+        undefined,
+        undefined,
+        historicalAt,
+        true,
+      );
+
+      expect(plugin.emotionState(session.id)).toBeUndefined();
+      expect(session.lastActivityAt).toBe(historicalAt);
+      await runtime.stop();
+    });
+
     it('does not couple agent-authored messages', async () => {
       vi.setSystemTime(new Date(2026, 0, 15, 3, 0, 0));
       const { runtime, plugin } = await boot({ slice: pluginSlice() });

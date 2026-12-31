@@ -20,6 +20,12 @@ export interface MessageMetadata {
   origin?: MessageOrigin;
   /** Host turn identity, when the host reports one (`turn-end`). */
   turnId?: string;
+  /**
+   * True for historical rows replayed to reconstruct a session after a restart.
+   * These are not live interactions: plugins must not couple emotion, resolve
+   * pending deliveries, or otherwise treat the user as present.
+   */
+  historical?: boolean;
 }
 
 /** A single message within a session. */

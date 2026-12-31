@@ -552,6 +552,10 @@ export class ProactiveChatPlugin implements Plugin {
     if (typeof payload !== 'object' || payload === null) return;
     const message = (payload as { message?: Message }).message;
     if (message === undefined) return;
+    // Replayed historical rows rebuild transcript state only: they are not a
+    // live user interaction, so do not couple emotion, resolve pending
+    // deliveries, schedule digests, or record activity for them.
+    if (message.metadata?.historical === true) return;
     // The host composed and spoke an outreach in delegate mode. This is the only
     // writer of `lastOutreach` on that path — `self` mode records its own send
     // directly — and without it the next brief cannot say "do not repeat" and the

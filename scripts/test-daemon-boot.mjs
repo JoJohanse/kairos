@@ -11,7 +11,7 @@
  * Zero dependencies beyond node builtins. Run with `node scripts/test-daemon-boot.mjs`.
  */
 import { spawn } from 'node:child_process';
-import { mkdtempSync, readFileSync, rmSync, unlinkSync, writeFileSync } from 'node:fs';
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { createServer } from 'node:http';
 import { tmpdir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
@@ -186,6 +186,7 @@ const main = async () => {
           gate: { mode: 'score' },
         },
         delivery: { mode: 'self' },
+        emotion: { decayRatePerHour: 0.1, socialNeedGrowthPerHour: 0.4, arousalFloor: 0.25 },
         persistence: { enabled: true, saveIntervalTicks: 1 },
       },
     },
@@ -207,8 +208,17 @@ const main = async () => {
       `sessions=${Object.keys(snap1.sessions || {}).length}`);
 
     // (b) Restart with advanced poll-state and no new messages: replay rebuilds session.
-    // Drop the snapshot so the new queue/emotion state comes solely from replay.
-    unlinkSync(join(dataDir, 'proactive-chat.json'));
+    // Seed a snapshot saved 75 minutes ago so emotion evolution across downtime
+    // is observable and any live-user coupling would reset socialNeed to 0.1.
+    const seeded = JSON.parse(readFileSync(join(dataDir, 'proactive-chat.json'), 'utf8'));
+    seeded.savedAt = Date.now() - 75 * 60_000;
+    seeded.sessions[threadId] = {
+      emotion: { valence: 0.7, arousal: 0.25, socialNeed: 0.1 },
+      sends: [],
+      queue: [],
+      lastSeenAt: seeded.savedAt,
+    };
+    writeFileSync(join(dataDir, 'proactive-chat.json'), JSON.stringify(seeded, null, 2));
     const boot2 = await bootOnce(
       'boot2', configPath, threadMapPath, almaPort,
       (ls) => ls.some((l) => l.includes('[kairos-boot]')) && ls.some((l) => l.includes('[proactive-chat] save')),
@@ -223,6 +233,10 @@ const main = async () => {
     check('b. replay preserves historical silence (not now)',
       typeof replaySilence === 'number' && replaySilence > 55 && replaySilence < 80,
       `silenceMinutes=${replaySilence}`);
+    const replaySocialNeed = snap2.sessions?.[threadId]?.emotion?.socialNeed;
+    check('b. replay does not couple emotion (socialNeed not reset to 0.1)',
+      typeof replaySocialNeed === 'number' && replaySocialNeed > 0.45,
+      `socialNeed=${replaySocialNeed}`);
 
     // (c) Third boot: sessions remain tickable; save keeps them.
     const boot3 = await bootOnce(

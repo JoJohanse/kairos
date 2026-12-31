@@ -88,6 +88,10 @@ export class SessionManager {
    * reflect when the turn really happened rather than the replay moment.
    * Omitted or non-finite values keep `#now()`.
    *
+   * `historical` marks a replayed row as transcript reconstruction rather than a
+   * live interaction; subscribers can skip online-user effects such as emotion
+   * coupling. Omitted or false keeps existing behaviour.
+   *
    * @throws If the session does not exist.
    */
   appendMessage(
@@ -97,6 +101,7 @@ export class SessionManager {
     metadata?: MessageMetadata,
     id?: string,
     timestamp?: number,
+    historical?: boolean,
   ): Message {
     const session = this.#sessions.get(sessionId);
     if (!session) {
@@ -104,13 +109,17 @@ export class SessionManager {
     }
     const timestampValue =
       typeof timestamp === 'number' && Number.isFinite(timestamp) ? timestamp : this.#now();
+    const mergedMetadata: MessageMetadata | undefined =
+      metadata === undefined && historical !== true
+        ? undefined
+        : { ...metadata, ...(historical === true ? { historical: true } : {}) };
     const message: Message = {
       id: id !== undefined && id.trim() !== '' ? id : randomUUID(),
       sessionId,
       role,
       content,
       timestamp: timestampValue,
-      ...(metadata === undefined ? {} : { metadata: { ...metadata } }),
+      ...(mergedMetadata === undefined ? {} : { metadata: mergedMetadata }),
     };
     session.messages.push(message);
     session.lastActivityAt = timestampValue;

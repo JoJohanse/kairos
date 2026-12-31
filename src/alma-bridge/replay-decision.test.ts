@@ -3,11 +3,8 @@ import { SessionManager } from '../core/session-manager.js';
 import { AlmaSessionAdapter } from './session-adapter.js';
 import { decide } from '../builtins/proactive-chat/decision.js';
 import {
-  applyUserMessageCoupling,
   DEFAULT_EMOTION_DYNAMICS,
   DEFAULT_EMOTION_STATE,
-  DEFAULT_INTERACTION_SOCIAL_NEED_RESET,
-  DEFAULT_USER_MESSAGE_AROUSAL_BUMP,
   evolveEmotion,
 } from '../builtins/proactive-chat/emotion.js';
 import { DEFAULT_PROACTIVE_CHAT } from '../builtins/proactive-chat/config.js';
@@ -44,7 +41,7 @@ const HERMES_EMOTION = {
 };
 
 describe('historical replay + relaxed decision params', () => {
-  it('does not mistake a replayed 3h-old turn for a fresh user interaction', () => {
+  it('rebuilds silence from the original timestamp without resetting socialNeed', () => {
     const boot = at(11);
     const originalAt = boot - 3 * HOUR_MS;
     const sessions = new SessionManager({ now: () => boot });
@@ -56,18 +53,18 @@ describe('historical replay + relaxed decision params', () => {
       sessionId: 's1',
       timestamp: new Date(originalAt).toISOString(),
       message: { id: 'msg-1', role: 'user', parts: [{ type: 'text', text: 'old turn' }] },
-    });
+    }, 0, true);
     expect(ingested.ok).toBe(true);
+    if (ingested.ok) expect(ingested.message.metadata).toEqual({ historical: true });
     expect(sessions.get('s1')?.lastActivityAt).toBe(originalAt);
 
-    // User-message coupling still fires on replay, resetting socialNeed.
-    const coupled = applyUserMessageCoupling(DEFAULT_EMOTION_STATE, {
-      userMessageArousalBump: DEFAULT_USER_MESSAGE_AROUSAL_BUMP,
-      interactionSocialNeedReset: DEFAULT_INTERACTION_SOCIAL_NEED_RESET,
-    });
+    // Historical replay skips user coupling, so the emotion store keeps evolving
+    // from its last saved state across the downtime (3h here).
+    const emotion = evolveEmotion(DEFAULT_EMOTION_STATE, 3 * HOUR_MS, HERMES_EMOTION);
+    expect(emotion.socialNeed).toBeGreaterThan(0.9);
 
-    const atBoot = decide({
-      emotion: coupled,
+    const result = decide({
+      emotion,
       now: boot,
       lastMessageAt: sessions.get('s1')?.lastActivityAt,
       lastProactiveSendAt: undefined,
@@ -75,24 +72,8 @@ describe('historical replay + relaxed decision params', () => {
       sentToday: 0,
       config: HERMES_DECISION,
     });
-    expect(atBoot.breakdown.silenceMinutes).toBeCloseTo(180, 1);
-    expect(atBoot.score).toBeLessThan(HERMES_DECISION.sendThreshold);
-
-    // Two hours of silence after boot: socialNeed grows 0.4/h, silence 5h.
-    const later = boot + 2 * HOUR_MS;
-    const evolved = evolveEmotion(coupled, 2 * HOUR_MS, HERMES_EMOTION);
-    const result = decide({
-      emotion: evolved,
-      now: later,
-      lastMessageAt: sessions.get('s1')?.lastActivityAt,
-      lastProactiveSendAt: undefined,
-      sentThisHour: 0,
-      sentToday: 0,
-      config: HERMES_DECISION,
-    });
     expect(result.veto).toBeNull();
-    expect(result.breakdown.silenceMinutes).toBeCloseTo(300, 1);
-    expect(result.breakdown.socialNeed).toBeGreaterThan(0.85);
+    expect(result.breakdown.silenceMinutes).toBeCloseTo(180, 1);
     expect(result.score).toBeGreaterThanOrEqual(HERMES_DECISION.sendThreshold);
     expect(result.outcome).toBe('generate');
   });

@@ -56,6 +56,19 @@ describe('SessionManager', () => {
     expect(manager.idleDurationMs(session.id)).toBe(9_000);
   });
 
+  it('appendMessage marks historical replays without changing default metadata', () => {
+    const manager = new SessionManager({ now: () => 10_000 });
+    const session = manager.create();
+
+    const normal = manager.appendMessage(session.id, 'user', 'live');
+    expect(normal.metadata).toBeUndefined();
+
+    const replay = manager.appendMessage(
+      session.id, 'user', 'old', undefined, undefined, 1_000, true,
+    );
+    expect(replay.metadata).toEqual({ historical: true });
+  });
+
   it('appendMessage falls back to now for non-finite timestamps', () => {
     const manager = new SessionManager({ now: () => 10_000 });
     const session = manager.create();

@@ -237,7 +237,7 @@ export class AlmaSessionAdapter {
   }
 
   /** Parse and append one Alma row. Blank/unparseable rows are ignored. */
-  ingest(sessionId: string, raw: unknown, fallbackIndex?: number): IngestResult {
+  ingest(sessionId: string, raw: unknown, fallbackIndex?: number, historical = false): IngestResult {
     if (typeof sessionId !== 'string' || sessionId.trim() === '') {
       return { ok: false, reason: 'sessionId must be a non-empty string' };
     }
@@ -259,6 +259,7 @@ export class AlmaSessionAdapter {
       Object.keys(metadata).length > 0 ? metadata : undefined,
       parsed.id,
       parsed.timestamp,
+      historical,
     );
     this.#mark(sessionId, parsed.id);
     return { ok: true, message };

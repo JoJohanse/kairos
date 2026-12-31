@@ -134,7 +134,7 @@ async function main() {
         let replayed = 0;
         for (const i of replayIndexes) {
           const row = recent[i];
-          const result = handle.sessionAdapter.ingest(threadId, { ...row, sessionId: threadId }, i);
+          const result = handle.sessionAdapter.ingest(threadId, { ...row, sessionId: threadId }, i, true);
           if (result.ok) replayed += 1;
         }
         console.log(

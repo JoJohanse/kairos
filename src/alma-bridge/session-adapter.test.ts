@@ -144,6 +144,25 @@ describe('AlmaSessionAdapter', () => {
     expect(sessions.idleDurationMs('s1')).toBe(4_000_000);
   });
 
+  it('marks ingested rows as historical when requested', () => {
+    const sessions = new SessionManager();
+    const send = vi.fn(async () => sessions.getOrCreate('s1').messages[0]!);
+    const adapter = new AlmaSessionAdapter({ sessions, send });
+
+    const live = adapter.ingest('s1', almaRow());
+    expect(live.ok).toBe(true);
+    if (live.ok) expect(live.message.metadata).toBeUndefined();
+
+    const replay = adapter.ingest(
+      's1',
+      almaRow({ id: 'row-2', message: { id: 'alma-msg-old', role: 'user', parts: [{ type: 'text', text: 'old' }] } }),
+      undefined,
+      true,
+    );
+    expect(replay.ok).toBe(true);
+    if (replay.ok) expect(replay.message.metadata).toEqual({ historical: true });
+  });
+
   it('deduplicates replays by stable id', () => {
     const sessions = new SessionManager();
     const send = vi.fn(async () => sessions.getOrCreate('s1').messages[0]!);
